@@ -5,6 +5,10 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "正在准备下载安装包…": "Preparing installer download…",
+  "正在写入安装包并准备安装…": "Writing installer and preparing installation…",
+  "正在启动安装器…": "Launching installer…",
+  "更新包仍在处理中，请保持窗口打开；完成后会自动更新状态。": "The update package is still being processed. Keep this window open; the status will update automatically when it finishes.",
   "当前 provider": "current provider",
   "配置": "Config",
   "会话": "Session",

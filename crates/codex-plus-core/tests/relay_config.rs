@@ -1332,7 +1332,8 @@ base_url = "https://z8.hk/v1"
 
     normalize_relay_profile_for_storage(&mut profile).unwrap();
 
-    assert!(profile.config_contents.contains("requires_openai_auth = true"));
+    assert!(!profile.config_contents.contains("requires_openai_auth"));
+    assert!(profile.config_contents.contains(r#"experimental_bearer_token = "sk-test-redacted""#));
     assert!(profile.config_contents.contains(r#"base_url = "https://z8.hk/v1""#));
     assert!(profile.auth_contents.contains(r#""OPENAI_API_KEY""#));
 }
@@ -2522,7 +2523,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-a.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-a.json");
     assert!(!config.contains("cc-switch-model-catalog.json"));
 
     let catalog: serde_json::Value = serde_json::from_str(
@@ -2565,7 +2566,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-a.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-a.json");
     assert!(!config.contains("cc-switch-model-catalog.json"));
 }
 
@@ -3578,9 +3579,9 @@ experimental_bearer_token = "sk-old"
     let auth: serde_json::Value = serde_json::from_str(&profile.auth_contents).unwrap();
     assert_eq!(auth["OPENAI_API_KEY"], "sk-old");
     assert!(
-        !profile
+        profile
             .config_contents
-            .contains("experimental_bearer_token")
+            .contains(r#"experimental_bearer_token = "sk-old""#)
     );
 }
 
@@ -4031,7 +4032,7 @@ base_url = "https://relay.example/v1"
     assert!(auth.get("auth_mode").is_none());
     assert!(auth.get("tokens").is_none());
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(!config.contains("experimental_bearer_token"));
+    assert!(config.contains(r#"experimental_bearer_token = "sk-new""#));
     assert!(config.contains("requires_openai_auth = true"));
     assert!(config.contains(r#"model_provider = "custom""#));
     assert!(config.contains("[model_providers.custom]"));
@@ -4074,12 +4075,12 @@ experimental_bearer_token = "sk-new"
     assert!(config.contains(r#"name = "custom""#));
     assert!(config.contains(r#"wire_api = "responses""#));
     let parsed: toml::Value = toml::from_str(&config).unwrap();
-    assert_eq!(parsed["model_providers"]["custom"]["requires_openai_auth"].as_bool(), Some(true));
+    assert!(parsed["model_providers"]["custom"].get("requires_openai_auth").is_none());
     let auth = read_live_auth_value(temp.path());
     assert_eq!(auth["OPENAI_API_KEY"], "sk-new");
     assert!(auth.get("tokens").is_none());
     assert!(config.contains(r#"base_url = "https://relay.example/v1""#));
-    assert!(!config.contains("experimental_bearer_token"));
+    assert!(config.contains(r#"experimental_bearer_token = "sk-new""#));
     assert!(!config.contains("live_provider"));
     assert!(!config.contains("https://live.example/v1"));
 }
@@ -4115,7 +4116,7 @@ requires_openai_auth = true
     assert!(config.contains(r#"name = "max_ai""#));
     assert!(config.contains(r#"base_url = "https://max2.jojocode.com/v1""#));
     assert!(config.contains("requires_openai_auth = true"));
-    assert!(!config.contains("experimental_bearer_token"));
+    assert!(config.contains(r#"experimental_bearer_token = "sk-new""#));
     assert!(!config.contains("[model_providers.custom]"));
 }
 
@@ -4342,7 +4343,7 @@ experimental_bearer_token = "sk-provider-token"
     assert!(auth.as_object().is_some_and(|object| object.is_empty()));
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(!config.contains("experimental_bearer_token"));
+    assert!(config.contains(r#"experimental_bearer_token = "sk-provider-token""#));
     assert!(config.contains("requires_openai_auth = true"));
 }
 
@@ -4542,11 +4543,11 @@ experimental_bearer_token = "sk-new"
     assert!(config.contains(r#"base_url = "https://max2.jojocode.com/v1""#));
     assert!(config.contains(r#"wire_api = "responses""#));
     let parsed: toml::Value = toml::from_str(&config).unwrap();
-    assert_eq!(parsed["model_providers"]["custom"]["requires_openai_auth"].as_bool(), Some(true));
+    assert!(parsed["model_providers"]["custom"].get("requires_openai_auth").is_none());
     let auth = read_live_auth_value(temp.path());
     assert_eq!(auth["OPENAI_API_KEY"], "sk-new");
     assert!(auth.get("tokens").is_none());
-    assert!(!config.contains("experimental_bearer_token"));
+    assert!(config.contains(r#"experimental_bearer_token = "sk-new""#));
 }
 
 #[test]
@@ -4610,7 +4611,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-a.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-a.json");
     let catalog_path = temp.path().join("model-catalogs").join("relay-a.json");
     assert!(catalog_path.exists());
     let catalog = std::fs::read_to_string(&catalog_path).unwrap();
@@ -4659,10 +4660,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(
-        config.contains(r#"model_catalog_json = "model-catalogs/relay-routes.json""#),
-        "custom Responses provider with model routes must write a catalog: {config}"
-    );
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-routes.json");
     let catalog = std::fs::read_to_string(
         temp.path().join("model-catalogs").join("relay-routes.json"),
     )
@@ -4767,7 +4765,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-gpt56.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-gpt56.json");
     let catalog: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(temp.path().join("model-catalogs").join("relay-gpt56.json"))
             .unwrap(),
@@ -4836,7 +4834,7 @@ base_url = "https://relay.example/v1"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-astra.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-astra.json");
     let catalog: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(temp.path().join("model-catalogs/relay-astra.json")).unwrap(),
     )
@@ -4953,10 +4951,7 @@ experimental_bearer_token = "sk-deepseek"
         Some("mcp__node_repl")
     );
     assert_eq!(parsed["features"]["goals"].as_bool(), Some(true));
-    assert_eq!(
-        parsed["model_catalog_json"].as_str(),
-        Some("model-catalogs/deepseek-responses.json")
-    );
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/deepseek-responses.json");
 
     let catalog: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
@@ -5181,7 +5176,7 @@ wire_api = "responses"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/deepseek-cc-switch.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/deepseek-cc-switch.json");
     assert!(!config.contains("cc-switch-model-catalog.json"));
     assert!(
         temp.path()
@@ -5246,10 +5241,7 @@ requires_openai_auth = true
         parsed["features"]["code_mode"]["enabled"].as_bool(),
         Some(true)
     );
-    assert_eq!(
-        parsed["model_catalog_json"].as_str(),
-        Some("model-catalogs/deepseek-relay-catalog.json")
-    );
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/deepseek-relay-catalog.json");
     let catalog: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
             temp.path()
@@ -5475,9 +5467,7 @@ fn managed_responses_with_openai_session_copies_external_lite_catalog() {
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
     assert!(config.contains("model_provider = \"openai\""));
-    assert!(config.contains(
-        "model_catalog_json = \"model-catalogs/managed-openai-external.json\""
-    ));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/managed-openai-external.json");
     let copied: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
             temp.path()
@@ -5540,7 +5530,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-gpt56-external.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-gpt56-external.json");
     let copied: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
             temp.path()
@@ -5656,7 +5646,7 @@ experimental_bearer_token = "sk-ark"
     // 后缀不得进入 config.toml 的 model 字段，否则 codex 无法匹配 catalog
     assert!(!config.contains("[1M]"));
     assert!(config.contains(r#"model = "deepseek-v4-flash""#));
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-ark.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-ark.json");
 
     let catalog_path = temp.path().join("model-catalogs").join("relay-ark.json");
     assert!(catalog_path.exists());
@@ -5701,7 +5691,7 @@ experimental_bearer_token = "sk-ark"
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
     assert!(!config.contains("[1M]"));
     assert!(config.contains(r#"model = "glm-5.2""#));
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-ark.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-ark.json");
 
     let catalog =
         std::fs::read_to_string(temp.path().join("model-catalogs").join("relay-ark.json")).unwrap();
@@ -5789,7 +5779,7 @@ experimental_bearer_token = "sk-new"
     apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-fusheng.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-fusheng.json");
     assert!(!config.contains("model-catalogs/relay-a6.json"));
 
     let catalog =
@@ -5831,7 +5821,7 @@ experimental_bearer_token = "sk-new"
     // model 为空时，应取 model_list 第一条的 slug（剥离后缀）写入 config.toml
     assert!(config.contains(r#"model = "deepseek/deepseek-v4-flash""#));
     assert!(!config.contains("[1M]"));
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-a.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-a.json");
 }
 
 #[test]
@@ -5960,7 +5950,7 @@ experimental_bearer_token = "sk-new"
 
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"model_catalog_json = "model-catalogs/relay-auto-only.json""#));
+    assert_managed_catalog_pointer(&config, temp.path(), "model-catalogs/relay-auto-only.json");
     let catalog: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(temp.path().join("model-catalogs/relay-auto-only.json")).unwrap(),
     )
@@ -6234,4 +6224,68 @@ experimental_bearer_token = "sk-new"
         config.contains("/mnt/external/catalog.json"),
         "普通路径不属于本次修复范围，必须原样保留：{config}"
     );
+}
+
+
+#[test]
+fn apply_relay_config_preserves_live_plugin_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("config.toml"),
+        r#"[plugins."figma@openai-curated"]
+enabled = true
+
+[plugins."trello@openai-curated"]
+enabled = false
+"#,
+    )
+    .unwrap();
+
+    apply_relay_config_to_home(
+        temp.path(),
+        "https://relay.example.test/v1",
+        "sk-test-redacted",
+    )
+    .unwrap();
+    let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+
+    assert!(
+        updated.contains(r#"[plugins."figma@openai-curated"]"#),
+        "带引号的插件条目必须保留，实际：{updated}"
+    );
+    assert!(updated.contains(r#"[plugins."trello@openai-curated"]"#));
+    // 值也要原样保留，不能只留下空表头。
+    assert!(updated.contains("enabled = false"));
+    // 同时不能破坏既有的供应商隔离行为。
+    assert!(updated.contains("[model_providers.custom]"));
+}
+
+
+#[test]
+fn apply_relay_config_does_not_invent_empty_plugins_table() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+
+    apply_relay_config_to_home(
+        temp.path(),
+        "https://relay.example.test/v1",
+        "sk-test-redacted",
+    )
+    .unwrap();
+    let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+
+    assert!(
+        !updated.contains("[plugins]"),
+        "live 无 plugins 时不得注入该段，实际：{updated}"
+    );
+}
+
+
+fn assert_managed_catalog_pointer(config: &str, home: &std::path::Path, relative: &str) {
+    let doc: toml::Value = toml::from_str(config).unwrap();
+    let actual = std::path::PathBuf::from(doc["model_catalog_json"].as_str().unwrap());
+    let wsl = doc.get("desktop").and_then(|value| value.get("runCodexInWindowsSubsystemForLinux")).and_then(toml::Value::as_bool) == Some(true);
+    let expected = if wsl { std::path::PathBuf::from(relative) } else { std::path::absolute(home.join(relative)).unwrap() };
+    assert_eq!(actual, expected);
+    assert!(home.join(actual).is_file());
 }

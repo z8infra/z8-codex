@@ -30,6 +30,7 @@ pub fn protocol_proxy_port() -> u16 {
 }
 pub const NO_AUTH_PROXY_BEARER_TOKEN: &str = "codex-plus-no-auth";
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_CONNECT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(150), Duration::from_millis(400)];
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 const UPSTREAM_IMAGE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -56,6 +57,8 @@ const ERROR_BODY_PREVIEW_LIMIT: usize = 1024;
 const COMPACTION_TRIGGER_TYPE: &str = "compaction_trigger";
 /// codex 期望响应里恰好包含一个的压缩结果 item，`encrypted_content` 只透传不校验。
 const COMPACTION_OUTPUT_TYPE: &str = "compaction";
+const LOCAL_COMPACTION_PREFIX: &str = "codexplusplus:summary:v1:";
+const MAX_NATIVE_COMPACTION_PROBE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// 本地代理生成摘要时注入的 user 指令（对齐 openai/codex prompts/templates/compact/prompt.md）。
 const COMPACTION_SUMMARY_INSTRUCTION: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work.";
 /// 历史回放时 `compaction` item 展开成的文本前缀（对齐 codex SUMMARY_PREFIX 语义）。
@@ -66,33 +69,20 @@ const COMPACTION_REPLAY_PREFIX: &str = "Another language model started to solve 
 pub fn request_has_compaction_trigger(body: &Value) -> bool {
     body.get("input")
         .and_then(Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .rev()
-                .find(|item| item.get("type").and_then(Value::as_str).is_some())
-                .map(|item| {
-                    item.get("type").and_then(Value::as_str) == Some(COMPACTION_TRIGGER_TYPE)
-                })
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some(COMPACTION_TRIGGER_TYPE)
+            })
         })
-        .unwrap_or(false)
 }
 
 /// 从请求 input 中剥离 `compaction_trigger` 控制项，返回去掉后的请求体。
 /// codex 只把它放在 input 末尾，其余位置的按未知类型忽略。
 fn strip_compaction_trigger(mut body: Value) -> Value {
-    if let Some(items) = body
-        .get_mut("input")
-        .and_then(Value::as_array_mut)
-        .filter(|items| !items.is_empty())
-    {
-        while items
-            .last()
-            .and_then(|item| item.get("type").and_then(Value::as_str))
-            == Some(COMPACTION_TRIGGER_TYPE)
-        {
-            items.pop();
-        }
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| {
+            item.get("type").and_then(Value::as_str) != Some(COMPACTION_TRIGGER_TYPE)
+        });
     }
     body
 }
@@ -222,9 +212,19 @@ pub fn responses_to_chat_completions(body: Value) -> anyhow::Result<Value> {
 }
 
 pub fn responses_to_chat_completions_with_options(
-    body: Value,
+    mut body: Value,
     standard: bool,
 ) -> anyhow::Result<Value> {
+    validate_chat_attachments(&body)?;
+    if body.get("input").and_then(Value::as_array).is_some_and(|items| items.iter().any(|item|
+        item.get("type").and_then(Value::as_str) == Some("agent_message")
+        && item.get("encrypted_content").is_some_and(|value| !value.is_null()))) {
+        return Err(UnsupportedProxyInput("encrypted agent content").into());
+    }
+    expand_local_compaction_history(&mut body);
+    if input_has_native_compaction(&body) {
+        return Err(NativeCompactionUnsupported::history().into());
+    }
     let mut result = json!({});
 
     if let Some(model) = body.get("model") {
@@ -282,15 +282,9 @@ pub fn responses_to_chat_completions_with_options(
 
     apply_chat_reasoning_options(&mut result, &body, model, standard);
 
-    let tool_context = build_codex_tool_context(body.get("tools"));
-    let mut has_chat_tools = false;
-    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
-        let converted = responses_tools_to_chat_tools(tools, &tool_context);
-        if !converted.is_empty() {
-            has_chat_tools = true;
-            result["tools"] = json!(converted);
-        }
-    }
+    let ChatToolProjection { context: tool_context, tools } = chat_tool_projection(&body);
+    let has_chat_tools = !tools.is_empty();
+    if has_chat_tools { result["tools"] = json!(tools); }
 
     if has_chat_tools {
         if let Some(tool_choice) = body
@@ -324,7 +318,7 @@ pub fn chat_completion_to_response_with_request(
     body: Value,
     original_request: &Value,
 ) -> anyhow::Result<Value> {
-    let context = build_codex_tool_context(original_request.get("tools"));
+    let context = chat_tool_projection(original_request).context;
     chat_completion_to_response_with_context(body, &context, Some(original_request))
 }
 
@@ -386,10 +380,14 @@ pub struct UpstreamProxyResponse {
     pub content_type: String,
     pub is_stream: bool,
     pub wire_api: UpstreamWireApi,
-    /// 仅标记 Chat Completions 的合成摘要兼容路径；原生 Responses 保持透传。
-    /// 响应必须由代理重组为单个 `compaction` 输出项。
+    /// 仅标记需要代理重组的合成摘要兼容路径。
     pub compaction: bool,
-    pub response: reqwest::Response,
+    /// 原生上游已返回恰好一个 compaction 项或完整失败流时为真，
+    /// 调用方必须原样透传。
+    pub native_compaction_passthrough: bool,
+    /// 响应体已经读完。为 Some 时不要再读 response。
+    pub buffered_body: Option<Vec<u8>>,
+    pub response: Option<reqwest::Response>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -416,6 +414,18 @@ impl UpstreamProxyResponse {
 
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status_code)
+    }
+
+    pub async fn read_body(&mut self) -> anyhow::Result<Vec<u8>> {
+        if let Some(body) = &self.buffered_body {
+            return Ok(body.clone());
+        }
+        let response = self.response.take().context("缺少上游响应")?;
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    pub fn take_response(&mut self) -> anyhow::Result<reqwest::Response> {
+        self.response.take().context("缺少上游响应")
     }
 }
 
@@ -453,10 +463,49 @@ pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
-    tokio::time::timeout(timeout, request.send())
-        .await
-        .with_context(|| format!("上游请求超过 {} 秒未返回响应头", timeout.as_secs()))?
-        .context("上游请求失败")
+    // RequestBuilder 只有在 body 可克隆时才能重试；不可克隆时保持单次请求。
+    let retry_source = request.try_clone();
+    let mut pending = Some(request);
+    let mut retries = 0_usize;
+    loop {
+        let builder = pending.take().expect("upstream request builder missing");
+        match tokio::time::timeout(timeout, builder.send()).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(error)) => {
+                // 只重试连接/TLS 握手失败：此时请求体尚未送达上游，重试是幂等的。
+                // 超时和其它错误可能已经在上游产生副作用，原样返回。
+                let retry_delay = error
+                    .is_connect()
+                    .then(|| UPSTREAM_CONNECT_RETRY_DELAYS.get(retries))
+                    .flatten()
+                    .copied();
+                if let Some(delay) = retry_delay
+                    && let Some(source) = retry_source.as_ref()
+                    && let Some(retry) = source.try_clone()
+                {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.upstream_connect_retry",
+                        json!({
+                            "attempt": retries + 1,
+                            "delayMs": delay.as_millis(),
+                            "failureKind": "connect"
+                        }),
+                    );
+                    tokio::time::sleep(delay).await;
+                    retries += 1;
+                    pending = Some(retry);
+                    continue;
+                }
+                return Err(anyhow::Error::new(error).context("上游请求失败"));
+            }
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "上游请求超过 {} 秒未返回响应头",
+                    timeout.as_secs()
+                ));
+            }
+        }
+    }
 }
 
 pub struct ChatSseToResponsesConverter {
@@ -481,6 +530,12 @@ pub struct CompactionSseConverter {
     sse_buffer: String,
     sse_utf8_remainder: Vec<u8>,
     responses_wire: bool,
+    completed: bool,
+}
+
+pub struct CompactionSseOutcome {
+    pub payload: Vec<u8>,
+    pub succeeded: bool,
 }
 
 impl CompactionSseConverter {
@@ -495,6 +550,7 @@ impl CompactionSseConverter {
             sse_buffer: String::new(),
             sse_utf8_remainder: Vec::new(),
             responses_wire: true,
+            completed: false,
         }
     }
 
@@ -518,6 +574,12 @@ impl CompactionSseConverter {
     /// 喂入上游流式响应的一个网络 chunk。SSE 事件可能被 TCP 拆开，
     /// 内部按 `\n\n` 边界缓冲；残缺块留在缓冲区等下一个 chunk。
     pub fn push_upstream_bytes(&mut self, bytes: &[u8]) {
+        let mut utf8 = self.sse_utf8_remainder.clone();
+        utf8.extend_from_slice(bytes);
+        if std::str::from_utf8(&utf8).is_err_and(|error| error.error_len().is_some()) {
+            self.fail("压缩响应包含无效 UTF-8".to_string(), Some("compaction_invalid_stream".to_string()));
+            return;
+        }
         append_utf8_safe(&mut self.sse_buffer, &mut self.sse_utf8_remainder, bytes);
         while let Some(block) = take_sse_block(&mut self.sse_buffer) {
             if block.trim().is_empty() {
@@ -546,6 +608,7 @@ impl CompactionSseConverter {
             return;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+            self.fail("压缩响应包含无效 SSE JSON".to_string(), Some("compaction_invalid_stream".to_string()));
             return;
         };
         let event_type = chunk
@@ -556,6 +619,8 @@ impl CompactionSseConverter {
             event_type,
             "response.failed" | "response.incomplete" | "error"
         ) || chunk.get("error").is_some_and(|error| !error.is_null())
+            || chunk.pointer("/response/error").is_some_and(|error| !error.is_null())
+            || matches!(chunk.pointer("/response/status").and_then(Value::as_str), Some("failed" | "incomplete"))
         {
             let error = chunk
                 .pointer("/response/error")
@@ -596,6 +661,7 @@ impl CompactionSseConverter {
                     self.capture_final_summary(Some(&json!(text)));
                 }
                 "response.completed" => {
+                    self.completed = true;
                     let text = chunk
                         .get("response")
                         .map(extract_summary_text_from_responses)
@@ -609,6 +675,13 @@ impl CompactionSseConverter {
             .and_then(Value::as_array)
             .and_then(|choices| choices.first())
         {
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                if reason == "stop" {
+                    self.completed = true;
+                } else {
+                    self.fail("压缩摘要没有正常完成".to_string(), Some("compaction_incomplete".to_string()));
+                }
+            }
             if let Some(content) = choice
                 .get("delta")
                 .and_then(|delta| delta.get("content"))
@@ -643,7 +716,11 @@ impl CompactionSseConverter {
     /// 链式推理上游（DeepSeek thinking 等）会把推理过程以 `<think>` 块
     /// 混进正文，这里统一剥掉首部完整 think 块，只保留真正的摘要答案；
     /// think 块未闭合（上游截断）时整个丢弃——剩下的只有推理残片。
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_outcome().payload
+    }
+
+    pub fn finish_with_outcome(mut self) -> CompactionSseOutcome {
         if let Some(final_summary) = self.final_summary.take() {
             self.summary = final_summary;
         }
@@ -661,6 +738,11 @@ impl CompactionSseConverter {
                 "上游返回了空摘要，无法完成压缩".to_string(),
                 Some("compaction_empty_summary".to_string()),
             ));
+        }
+        if self.failed.is_none() && (!self.completed || !self.sse_utf8_remainder.is_empty()
+            || self.sse_buffer.lines().any(|line| !line.trim().is_empty() && !line.starts_with(':')))
+        {
+            self.failed = Some(("上游压缩响应未完整结束，未生成 checkpoint".to_string(), Some("compaction_incomplete".to_string())));
         }
         let mut output = String::new();
         let mut response = json!({
@@ -689,12 +771,12 @@ impl CompactionSseConverter {
                 json!({"type": "response.failed", "sequence_number": 1, "response": response}),
             );
             output.push_str("data: [DONE]\n\n");
-            return output.into_bytes();
+            return CompactionSseOutcome { payload: output.into_bytes(), succeeded: false };
         }
         let compaction_item = json!({
             "id": self.compaction_id,
             "type": COMPACTION_OUTPUT_TYPE,
-            "encrypted_content": self.summary
+            "encrypted_content": format!("{LOCAL_COMPACTION_PREFIX}{}", json!(self.summary))
         });
         for (sequence_number, event_type) in [
             (1, "response.output_item.added"),
@@ -723,7 +805,7 @@ impl CompactionSseConverter {
             }),
         );
         output.push_str("data: [DONE]\n\n");
-        output.into_bytes()
+        CompactionSseOutcome { payload: output.into_bytes(), succeeded: true }
     }
 }
 
@@ -742,6 +824,7 @@ pub fn wrap_non_stream_response_as_compaction(
 ) -> anyhow::Result<Vec<u8>> {
     let upstream_json: Value = serde_json::from_slice(upstream_body)?;
     let mut converter = CompactionSseConverter::new(model);
+    let wire = if upstream_json.get("choices").is_some() { UpstreamWireApi::ChatCompletions } else { UpstreamWireApi::Responses };
     if let Some(error) = upstream_json.get("error").filter(|value| !value.is_null()) {
         converter.fail(
             error
@@ -766,6 +849,11 @@ pub fn wrap_non_stream_response_as_compaction(
         );
         return Ok(converter.finish());
     }
+    if validate_compaction_json_completion(&upstream_json, wire).is_err() {
+        converter.fail("上游压缩摘要未正常完成".to_string(), Some("compaction_incomplete".to_string()));
+        return Ok(converter.finish());
+    }
+    converter.completed = true;
     converter.push_summary_text(&text);
     Ok(converter.finish())
 }
@@ -796,11 +884,6 @@ fn extract_summary_text_from_response_item(item: &Value) -> String {
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
-        Some(COMPACTION_OUTPUT_TYPE) => item
-            .get("encrypted_content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
         _ => String::new(),
     }
 }
@@ -821,14 +904,390 @@ fn extract_summary_text_from_chat(response: &Value) -> String {
 /// 历史回放：把 codex 历史里的 `compaction` item 展开成明文 user 消息。
 /// codex 下游请求会把上次压缩结果作为 `{"type":"compaction","encrypted_content":"..."}`
 /// 放进 input，第三方模型看不懂该类型，必须转成文本。
+fn response_body_is_stream(content_type: &str, body: &[u8]) -> bool {
+    if content_type.contains("text/event-stream") {
+        return true;
+    }
+    let trimmed = body
+        .iter()
+        .copied()
+        .skip_while(|byte| byte.is_ascii_whitespace())
+        .take(6)
+        .collect::<Vec<_>>();
+    trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:")
+}
+
+fn output_compaction_count(output: Option<&Value>) -> Option<usize> {
+    let items = output?.as_array()?;
+    let compactions = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some(COMPACTION_OUTPUT_TYPE));
+    if compactions
+        .clone()
+        .any(|item| usable_compaction_content(item).is_none())
+    {
+        return Some(0);
+    }
+    Some(compactions.count())
+}
+
+async fn read_limited_upstream_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(content_length) = response.content_length()
+        && content_length > limit as u64
+    {
+        anyhow::bail!("上游响应体超过 {limit} 字节限制");
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            anyhow::bail!("上游响应体超过 {limit} 字节限制");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn usable_compaction_content(item: &Value) -> Option<&str> {
+    item.get("encrypted_content")?
+        .as_str()
+        .filter(|content| !content.is_empty())
+}
+
+fn json_compaction_count(value: &Value) -> Option<usize> {
+    if let Some(count) = output_compaction_count(value.get("output")) {
+        return Some(count);
+    }
+    value
+        .get("response")
+        .and_then(|response| output_compaction_count(response.get("output")))
+}
+
+/// 按 Codex 实际消费的 SSE item-done 事件统计原生压缩项。
+/// 非流式调用仍兼容 JSON output，但流式请求不能把 JSON 当作原生 v2 透传。
+fn upstream_compaction_item_count(body: &[u8], content_type: &str) -> Option<usize> {
+    if response_body_is_stream(content_type, body) {
+        let text = std::str::from_utf8(body).ok()?.replace("\r\n", "\n");
+        let mut count = 0;
+        let mut completed = false;
+        let tail = text.rsplit("\n\n").next().unwrap_or("");
+        if tail.lines().any(|line| !line.trim().is_empty() && !line.starts_with(':')) { return None; }
+        for block in text.split("\n\n") {
+            let mut event_name = None;
+            let mut data_parts = Vec::new();
+            for line in block.lines() {
+                if let Some(event) = strip_sse_field(line, "event") {
+                    event_name = Some(event.trim());
+                }
+                if let Some(data) = strip_sse_field(line.trim_end_matches('\r'), "data") {
+                    data_parts.push(data);
+                }
+            }
+            if data_parts.is_empty() {
+                continue;
+            }
+            let data = data_parts.join("\n");
+            if data.trim() == "[DONE]" {
+                continue;
+            }
+            let json = serde_json::from_str::<Value>(&data).ok()?;
+            let event = event_name.or_else(|| json.get("type").and_then(Value::as_str));
+            if completed { return None; }
+            match event {
+                Some("response.output_item.done")
+                    if json
+                        .get("item")
+                        .and_then(|item| item.get("type"))
+                        .and_then(Value::as_str)
+                        == Some(COMPACTION_OUTPUT_TYPE) =>
+                {
+                    if usable_compaction_content(json.get("item")?).is_none() {
+                        return Some(0);
+                    }
+                    count += 1;
+                }
+                Some("response.completed") => {
+                    json.get("response")?.get("id")?.as_str()?;
+                    if matches!(json.pointer("/response/status").and_then(Value::as_str), Some("failed" | "incomplete")) { return None; }
+                    completed = true;
+                }
+                Some("response.failed" | "response.incomplete" | "error") => return None,
+                _ => {}
+            }
+        }
+        return completed.then_some(count);
+    }
+    let Ok(json) = serde_json::from_slice::<Value>(body) else {
+        return None;
+    };
+    if json.get("error").is_some_and(|error| !error.is_null())
+        || json.get("status").and_then(Value::as_str).is_some_and(|status| status != "completed")
+    { return None; }
+    json_compaction_count(&json)
+}
+
+fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 400 && status_code != 422 {
+        return false;
+    }
+    // 只读取错误本身，避免回显请求中的 trigger 让无关参数错误触发降级。
+    let text = match serde_json::from_slice::<Value>(body) {
+        Ok(json) => {
+            let error = json.get("error").unwrap_or(&json);
+            [
+                error.as_str(),
+                error.get("message").and_then(Value::as_str),
+                error.get("code").and_then(Value::as_str),
+                error.get("param").and_then(Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+        }
+        Err(_) => String::from_utf8_lossy(body).into_owned(),
+    }
+    .to_ascii_lowercase();
+    let unrecognized = text.contains("unknown")
+        || text.contains("unrecognized")
+        || text.contains("unsupported")
+        || text.contains("unexpected")
+        || text.contains("not supported")
+        || text.contains("invalid type")
+        || text.contains("invalid_type")
+        || text.contains("additional propert");
+    text.contains(COMPACTION_TRIGGER_TYPE) && unrecognized
+}
+
+fn sse_block_type(block: &str) -> Option<String> {
+    let mut event_name = None;
+    let mut data_parts = Vec::new();
+    for line in block.lines() {
+        if let Some(event) = strip_sse_field(line, "event") {
+            event_name = Some(event.trim().to_string());
+        }
+        if let Some(data) = strip_sse_field(line.trim_end_matches('\r'), "data") {
+            data_parts.push(data);
+        }
+    }
+    if let Some(name) = event_name.filter(|name| !name.is_empty()) {
+        return Some(name);
+    }
+    let data = data_parts.join("\n");
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str::<Value>(data).ok().and_then(|json| {
+        json.get("type")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    })
+}
+
+fn upstream_has_terminal_failure(body: &[u8], content_type: &str) -> bool {
+    if response_body_is_stream(content_type, body) {
+        let text = String::from_utf8_lossy(body).replace("\r\n", "\n");
+        return text.split("\n\n").any(|block| {
+            matches!(
+                sse_block_type(block).as_deref(),
+                Some("response.failed" | "response.incomplete" | "error")
+            )
+        });
+    }
+    serde_json::from_slice::<Value>(body).is_ok_and(|json| {
+        json.get("error").is_some_and(|error| !error.is_null())
+            || matches!(
+                json.get("status").and_then(Value::as_str),
+                Some("failed" | "incomplete")
+            )
+    })
+}
+
+fn render_native_compaction_as_sse(body: &[u8]) -> Option<Vec<u8>> {
+    let json = serde_json::from_slice::<Value>(body).ok()?;
+    let response = if json.get("output").is_some() {
+        json
+    } else {
+        json.get("response")?.clone()
+    };
+    let output = response.get("output")?.as_array()?;
+    let mut compaction_items = output.iter().filter(|item| {
+        item.get("type").and_then(Value::as_str) == Some(COMPACTION_OUTPUT_TYPE)
+            && usable_compaction_content(item).is_some()
+    });
+    let item = compaction_items.next()?.clone();
+    if compaction_items.next().is_some() {
+        return None;
+    }
+    let mut sse = String::new();
+    let mut created_response = response.clone();
+    created_response["status"] = json!("in_progress");
+    created_response["output"] = json!([]);
+    push_sse(
+        &mut sse,
+        "response.created",
+        json!({
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": created_response
+        }),
+    );
+    push_sse(
+        &mut sse,
+        "response.output_item.added",
+        json!({
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": item
+        }),
+    );
+    push_sse(
+        &mut sse,
+        "response.output_item.done",
+        json!({
+            "type": "response.output_item.done",
+            "sequence_number": 2,
+            "output_index": 0,
+            "item": item
+        }),
+    );
+    push_sse(
+        &mut sse,
+        "response.completed",
+        json!({
+            "type": "response.completed",
+            "sequence_number": 3,
+            "response": response
+        }),
+    );
+    sse.push_str("data: [DONE]\n\n");
+    Some(sse.into_bytes())
+}
+
+fn incomplete_compaction_stream(_body: &[u8]) -> Vec<u8> {
+    // 验收未完成时绝不能先交付部分 checkpoint，再追加一个失败事件。
+    let mut output = String::new();
+    push_sse(
+        &mut output,
+        "response.failed",
+        json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_compact_incomplete",
+                "status": "failed",
+                "error": {
+                    "message": "remote compaction v2 stream closed before response.completed",
+                    "type": "stream_error"
+                }
+            }
+        }),
+    );
+    output.into_bytes()
+}
+
+#[derive(Debug)]
+struct NativeCompactionUnsupported {
+    message: &'static str,
+}
+
+impl NativeCompactionUnsupported {
+    fn history() -> Self {
+        Self {
+            message: "This compaction checkpoint cannot be converted to a text summary. Use a compatible Responses upstream or start a new conversation.",
+        }
+    }
+}
+
+impl std::fmt::Display for NativeCompactionUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for NativeCompactionUnsupported {}
+
+fn native_compaction_unsupported_result(
+    error: anyhow::Error,
+) -> anyhow::Result<UpstreamProxyResponse> {
+    if error
+        .downcast_ref::<NativeCompactionUnsupported>()
+        .is_some()
+    {
+        let body = json!({
+            "error": {
+                "message": error.to_string(),
+                "type": "compaction_incompatible",
+                "code": "native_compaction_unsupported"
+            }
+        });
+        Ok(UpstreamProxyResponse {
+            status_code: 400,
+            content_type: "application/json".to_string(),
+            is_stream: false,
+            wire_api: UpstreamWireApi::Responses,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: Some(serde_json::to_vec(&body).unwrap_or_default()),
+            response: None,
+        })
+    } else {
+        Err(error)
+    }
+}
+
+fn input_has_native_compaction(body: &Value) -> bool {
+    let is_native =
+        |item: &Value| item.get("type").and_then(Value::as_str) == Some(COMPACTION_OUTPUT_TYPE);
+    match body.get("input") {
+        Some(Value::Array(items)) => items.iter().any(is_native),
+        Some(Value::Object(_)) => is_native(&body["input"]),
+        _ => false,
+    }
+}
+
+/// 只展开带版本标识、可解码的本地摘要；未知/旧格式仍视为原生状态。
 fn expand_compaction_item(item: &Value) -> Option<Value> {
-    let summary = item.get("encrypted_content").and_then(Value::as_str)?;
+    if item.get("type").and_then(Value::as_str) != Some(COMPACTION_OUTPUT_TYPE) {
+        return None;
+    }
+    let encoded = item
+        .get("encrypted_content")?
+        .as_str()?
+        .strip_prefix(LOCAL_COMPACTION_PREFIX)?;
+    let summary: String = serde_json::from_str(encoded).ok()?;
+    if summary.trim().is_empty() {
+        return None;
+    }
     let mut text = COMPACTION_REPLAY_PREFIX.to_string();
-    text.push_str(summary);
+    text.push_str(&summary);
     Some(json!({
+        "type": "message",
         "role": "user",
-        "content": text
+        "content": [{ "type": "input_text", "text": text }]
     }))
+}
+
+fn expand_local_compaction_history(body: &mut Value) {
+    match body.get_mut("input") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(message) = expand_compaction_item(item) {
+                    *item = message;
+                }
+            }
+        }
+        Some(input @ Value::Object(_)) => {
+            if let Some(message) = expand_compaction_item(input) {
+                *input = json!([message]);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Default for ChatSseToResponsesConverter {
@@ -1082,6 +1541,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
     beta_features: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     let mut request_json: Value = serde_json::from_str(body)?;
+    expand_local_compaction_history(&mut request_json);
     let is_stream = request_json
         .get("stream")
         .and_then(Value::as_bool)
@@ -1118,140 +1578,392 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
         Some(relay.id.as_str())
     );
     let relay_count = relays.len();
-    let mut is_compaction_request;
-    for (attempt, relay) in relays.into_iter().enumerate() {
-        validate_upstream(&relay)?;
-        let model_override = aggregate_upstream_model_override(&settings, &relay);
-        let (endpoint, upstream_body, wire_api, compaction) = upstream_request_parts(
-            &relay,
-            request_json.clone(),
-            request_path,
-            model_override.as_deref(),
-        )
-        .await?;
-        is_compaction_request = compaction;
-        let has_more_candidates = attempt + 1 < relay_count;
-        let header_timeout = response_header_timeout(is_stream);
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.upstream_request",
-            json!({
-                "relayId": relay.id,
-                "relayName": relay.name,
-                "endpoint": endpoint,
-                "wireApi": wire_api,
-                "stream": is_stream,
-                "attempt": attempt + 1,
-                "candidateCount": relay_count,
-                "headerTimeoutSeconds": header_timeout.as_secs(),
-                "modelRoute": model_route.as_ref().map(|route| json!({
-                    "sourceRelayId": route.source_relay_id,
-                    "sourceModel": route.source_model,
-                    "targetRelayId": route.relay.id,
-                    "upstreamModel": route.upstream_model
-                }))
-            }),
-        );
-        let mut builder = upstream_request_builder(
-            crate::http_client::proxied_client(&effective_user_agent(
-                &relay.user_agent,
-                original_user_agent,
-            ))?,
-            &endpoint,
-            &relay,
-            is_stream,
-            &upstream_body,
-        );
-        if wire_api == UpstreamWireApi::Responses {
-            if let Some(value) = beta_features.filter(|value| !value.is_empty()) {
-                builder = builder.header("x-codex-beta-features", value);
-            }
-        }
-        let upstream = match send_upstream_request_for_responses(builder, is_stream).await {
-            Ok(upstream) => upstream,
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "protocol_proxy.upstream_request_failed",
-                    json!({
-                        "relayId": relay.id,
-                        "relayName": relay.name,
-                        "endpoint": endpoint,
-                        "wireApi": wire_api,
-                        "stream": is_stream,
-                        "attempt": attempt + 1,
-                        "candidateCount": relay_count,
-                        "headerTimeoutSeconds": header_timeout.as_secs(),
-                        "willFailover": has_more_candidates,
-                        "error": error.to_string()
-                    }),
-                );
-                crate::relay_rotation::record_relay_request_failure(&settings);
-                if has_more_candidates {
-                    continue;
-                }
-                return Err(error).with_context(|| {
-                    format!(
-                        "供应商「{}」请求上游失败，endpoint: {}",
-                        relay.name, endpoint
-                    )
-                });
-            }
-        };
-        let status_code = upstream.status().as_u16();
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.upstream_response",
-            json!({
-                "relayId": relay.id,
-                "relayName": relay.name,
-                "endpoint": endpoint,
-                "wireApi": wire_api,
-                "stream": is_stream,
-                "statusCode": status_code,
-                "attempt": attempt + 1,
-                "candidateCount": relay_count,
-                "headerTimeoutSeconds": header_timeout.as_secs(),
-                "willFailover": has_more_candidates && !(200..300).contains(&status_code)
-            }),
-        );
-        crate::relay_rotation::record_relay_request_event(
-            &settings,
-            if (200..300).contains(&status_code) {
-                RotationEvent::Success
-            } else {
-                RotationEvent::Failure
-            },
-        );
-        let content_type = upstream
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        if (200..300).contains(&status_code) || !has_more_candidates {
-            return Ok(UpstreamProxyResponse {
-                status_code,
-                is_stream: is_stream || content_type.contains("text/event-stream"),
-                content_type,
+        for (attempt, relay) in relays.iter().cloned().enumerate() {
+            let has_more_candidates = attempt + 1 < relay_count;
+            validate_upstream(&relay)?;
+
+            let model_override = aggregate_upstream_model_override(&settings, &relay);
+            let preserve_native_request = relay.protocol == RelayProtocol::Responses
+                && (request_has_compaction_trigger(&request_json)
+                    || is_responses_compact_proxy_path(request_path));
+            let legacy_native_compaction = relay.protocol == RelayProtocol::Responses && is_responses_compact_proxy_path(request_path);
+            let probe_native_compaction = request_has_compaction_trigger(&request_json)
+                && relay.protocol == RelayProtocol::Responses
+                && !is_responses_compact_proxy_path(request_path);
+            let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
+                match upstream_request_parts(
+                    &relay,
+                    request_json.clone(),
+                    request_path,
+                    model_override.as_deref(),
+                    preserve_native_request,
+                )
+                .await
+                {
+                    Ok(parts) => parts,
+                    Err(error) => {
+
+                        if has_more_candidates && error.is::<NativeCompactionUnsupported>() {
+                            crate::relay_rotation::record_relay_request_failure(&settings);
+                            continue;
+                        }
+                        return native_compaction_unsupported_result(error);
+                    }
+                };
+            let is_compaction_request = compaction || probe_native_compaction;
+            let header_timeout = response_header_timeout(is_stream);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.upstream_request",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": relay.name,
+                    "endpoint": endpoint,
+                    "wireApi": wire_api,
+                    "stream": is_stream,
+                    "attempt": attempt + 1,
+                    "candidateCount": relay_count,
+                    "headerTimeoutSeconds": header_timeout.as_secs(),
+                    "modelRoute": model_route.as_ref().map(|route| json!({
+                        "sourceRelayId": route.source_relay_id,
+                        "sourceModel": route.source_model,
+                        "targetRelayId": route.relay.id,
+                        "upstreamModel": route.upstream_model
+                    }))
+                }),
+            );
+            let mut upstream = match send_responses_upstream_request(
+                &relay,
+                &endpoint,
+                &upstream_body,
                 wire_api,
-                compaction: is_compaction_request,
-                response: upstream,
+                is_stream,
+                original_user_agent,
+                beta_features,
+
+            )
+            .await
+            {
+                Ok(upstream) => upstream,
+                Err(error) => {
+
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.upstream_request_failed",
+                        json!({
+                            "relayId": relay.id,
+                            "relayName": relay.name,
+                            "endpoint": endpoint,
+                            "wireApi": wire_api,
+                            "stream": is_stream,
+                            "attempt": attempt + 1,
+                            "candidateCount": relay_count,
+                            "headerTimeoutSeconds": header_timeout.as_secs(),
+                            "willFailover": has_more_candidates,
+                            "error": error.to_string()
+                        }),
+                    );
+                    crate::relay_rotation::record_relay_request_failure(&settings);
+                    if has_more_candidates {
+                        continue;
+                    }
+                    return Err(error).with_context(|| {
+                        format!(
+                            "供应商「{}」请求上游失败，endpoint: {}",
+                            relay.name, endpoint
+                        )
+                    });
+                }
+            };
+            let mut status_code = upstream.status().as_u16();
+            let mut content_type = upstream
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+        if legacy_native_compaction {
+            let body = read_limited_upstream_body(&mut upstream, MAX_NATIVE_COMPACTION_PROBE_BODY_BYTES).await?;
+            let stream_response = response_body_is_stream(&content_type, &body);
+            let success = (200..300).contains(&status_code);
+            let terminal_failure = upstream_has_terminal_failure(&body, &content_type);
+            let valid = !success || terminal_failure
+                || upstream_compaction_item_count(&body, &content_type) == Some(1);
+            let (code, body, response_type) = if valid {
+                let body = if success && terminal_failure && stream_response {
+                    let mut converter = CompactionSseConverter::new("");
+                    converter.fail("原生压缩上游返回失败或不完整状态".to_string(), Some("compaction_failed".to_string()));
+                    converter.finish()
+                } else { body };
+                (status_code, body, content_type)
+            } else {
+                (502, serde_json::to_vec(&json!({"error":{"type":"compaction_incompatible",
+                    "code":"compaction_invalid_response", "message":"压缩上游未返回恰好一个完整有效的 checkpoint"}}))?,
+                    "application/json".to_string())
+            };
+            return Ok(UpstreamProxyResponse {
+                status_code: code, content_type: response_type, is_stream: valid && stream_response,
+                wire_api, compaction: false, native_compaction_passthrough: valid && success,
+                buffered_body: Some(body), response: None,
             });
         }
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.upstream_failover",
-            json!({
-                "relayId": relay.id,
-                "relayName": relay.name,
-                "endpoint": endpoint,
-                "wireApi": wire_api,
-                "stream": is_stream,
-                "statusCode": status_code,
-                "attempt": attempt + 1,
-                "candidateCount": relay_count,
-                "headerTimeoutSeconds": header_timeout.as_secs()
-            }),
-        );
-    }
-    anyhow::bail!("未找到可用的聚合供应商成员")
+            if probe_native_compaction {
+                let success = (200..300).contains(&status_code);
+
+
+                let probed = match read_limited_upstream_body(
+                    &mut upstream,
+                    MAX_NATIVE_COMPACTION_PROBE_BODY_BYTES,
+                )
+                .await
+                {
+                    Ok(body) => body.to_vec(),
+                    Err(error) => {
+
+                        return Err(error.into());
+                    }
+                };
+                let stream_response = response_body_is_stream(&content_type, &probed);
+
+
+                if success && upstream_has_terminal_failure(&probed, &content_type) {
+                    crate::relay_rotation::record_relay_request_failure(&settings);
+                    let probed = if stream_response {
+                        incomplete_compaction_stream(&probed)
+                    } else { probed };
+                    return Ok(UpstreamProxyResponse {
+                        status_code,
+                        is_stream: stream_response,
+                        content_type,
+                        wire_api,
+                        compaction: false,
+                        native_compaction_passthrough: stream_response,
+                        buffered_body: Some(probed),
+                        response: None,
+
+                    });
+                }
+                if success && stream_response {
+                    match upstream_compaction_item_count(&probed, &content_type) {
+                        Some(1) => {
+                            crate::relay_rotation::record_relay_request_event(
+                                &settings,
+                                RotationEvent::Success,
+                            );
+                            return Ok(UpstreamProxyResponse {
+                                status_code,
+                                is_stream: true,
+                                content_type,
+                                wire_api,
+                                compaction: false,
+                                native_compaction_passthrough: true,
+                                buffered_body: Some(probed),
+                                response: None,
+
+                            });
+                        }
+                        None => {
+                            crate::relay_rotation::record_relay_request_failure(&settings);
+                            return Ok(UpstreamProxyResponse {
+                                status_code,
+                                is_stream: true,
+                                content_type: "text/event-stream".to_string(),
+                                wire_api,
+                                compaction: false,
+                                native_compaction_passthrough: true,
+                                buffered_body: Some(incomplete_compaction_stream(&probed)),
+                                response: None,
+
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                } else if success
+                    && upstream_compaction_item_count(&probed, &content_type) == Some(1)
+                {
+                    crate::relay_rotation::record_relay_request_event(
+                        &settings,
+                        RotationEvent::Success,
+                    );
+                    if !is_stream {
+                        return Ok(UpstreamProxyResponse {
+                            status_code,
+                            is_stream: false,
+                            content_type,
+                            wire_api,
+                            compaction: false,
+                            native_compaction_passthrough: true,
+                            buffered_body: Some(probed),
+                            response: None,
+
+                        });
+                    }
+                    if let Some(sse) = render_native_compaction_as_sse(&probed) {
+                        return Ok(UpstreamProxyResponse {
+                            status_code,
+                            is_stream: true,
+                            content_type: "text/event-stream".to_string(),
+                            wire_api,
+                            compaction: false,
+                            native_compaction_passthrough: true,
+                            buffered_body: Some(sse),
+                            response: None,
+
+                        });
+                    }
+                }
+                if !success && !compaction_input_rejected(status_code, &probed) {
+                    crate::relay_rotation::record_relay_request_failure(&settings);
+                    if has_more_candidates {
+                        continue;
+                    }
+                    return Ok(UpstreamProxyResponse {
+                        status_code,
+                        is_stream: false,
+                        content_type,
+                        wire_api,
+                        compaction: false,
+                        native_compaction_passthrough: false,
+                        buffered_body: Some(probed),
+                        response: None,
+
+                    });
+                }
+
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.compaction_fallback",
+                    json!({
+                        "relayId": relay.id,
+                        "statusCode": status_code,
+                    }),
+                );
+                let fallback = upstream_request_parts(
+                    &relay,
+                    request_json.clone(),
+                    request_path,
+                    model_override.as_deref(),
+                    false,
+                )
+                .await;
+                let (fallback_endpoint, fallback_body, fallback_wire, _) = match fallback {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        if has_more_candidates && error.is::<NativeCompactionUnsupported>() {
+                            crate::relay_rotation::record_relay_request_failure(&settings);
+                            continue;
+                        }
+                        return native_compaction_unsupported_result(error);
+                    }
+                };
+                endpoint = fallback_endpoint;
+                upstream_body = fallback_body;
+                wire_api = fallback_wire;
+
+                upstream = match send_responses_upstream_request(
+                    &relay,
+                    &endpoint,
+                    &upstream_body,
+                    wire_api,
+                    is_stream,
+                    original_user_agent,
+                    beta_features,
+
+                )
+                .await
+                {
+                    Ok(upstream) => upstream,
+                    Err(error) => {
+
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "protocol_proxy.upstream_request_failed",
+                            json!({
+                                "relayId": relay.id,
+                                "endpoint": endpoint,
+                                "compactionFallback": true,
+                                "error": error.to_string()
+                            }),
+                        );
+                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        if has_more_candidates {
+                            continue;
+                        }
+                        return Err(error).with_context(|| {
+                            format!(
+                                "供应商「{}」请求上游失败，endpoint: {}",
+                                relay.name, endpoint
+                            )
+                        });
+                    }
+                };
+                status_code = upstream.status().as_u16();
+                content_type = upstream
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+            }
+
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.upstream_response",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": relay.name,
+                    "endpoint": endpoint,
+                    "wireApi": wire_api,
+                    "stream": is_stream,
+                    "statusCode": status_code,
+                    "attempt": attempt + 1,
+                    "candidateCount": relay_count,
+                    "headerTimeoutSeconds": header_timeout.as_secs(),
+                    "willFailover": has_more_candidates && !(200..300).contains(&status_code)
+                }),
+            );
+            crate::relay_rotation::record_relay_request_event(
+                &settings,
+                if (200..300).contains(&status_code) {
+                    RotationEvent::Success
+                } else {
+                    RotationEvent::Failure
+                },
+            );
+            if (200..300).contains(&status_code) || !has_more_candidates {
+
+                // 请求了 SSE 的兼容上游也可能返回 JSON 摘要；让调用方选择 JSON 包装器。
+                let json_compaction = is_compaction_request
+                    && content_type
+                        .split(';')
+                        .next()
+                        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+                return Ok(UpstreamProxyResponse {
+                    status_code,
+                    is_stream: (is_stream && !json_compaction)
+                        || content_type.contains("text/event-stream"),
+                    content_type,
+                    wire_api,
+                    compaction: is_compaction_request,
+                    native_compaction_passthrough: false,
+                    buffered_body: None,
+                    response: Some(upstream),
+
+                });
+            }
+
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.upstream_failover",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": relay.name,
+                    "endpoint": endpoint,
+                    "wireApi": wire_api,
+                    "stream": is_stream,
+                    "statusCode": status_code,
+                    "attempt": attempt + 1,
+                    "candidateCount": relay_count,
+                    "headerTimeoutSeconds": header_timeout.as_secs()
+                }),
+            );
+        }
+        anyhow::bail!("未找到可用的聚合供应商成员")
 }
 
 fn select_model_route(
@@ -1347,7 +2059,9 @@ pub async fn open_models_proxy_request(
         content_type,
         wire_api: UpstreamWireApi::Responses,
         compaction: false,
-        response: upstream,
+        native_compaction_passthrough: false,
+        buffered_body: None,
+        response: Some(upstream),
     })
 }
 
@@ -1397,7 +2111,9 @@ pub async fn open_audio_transcriptions_proxy_request(
         content_type,
         wire_api: UpstreamWireApi::AudioTranscriptions,
         compaction: false,
-        response: upstream,
+        native_compaction_passthrough: false,
+        buffered_body: None,
+        response: Some(upstream),
     })
 }
 
@@ -1529,7 +2245,9 @@ async fn open_image_proxy_request(
         content_type,
         wire_api,
         compaction: false,
-        response: upstream,
+        native_compaction_passthrough: false,
+        buffered_body: None,
+        response: Some(upstream),
     })
 }
 
@@ -1584,7 +2302,9 @@ pub async fn open_chat_completions_proxy_request(
         content_type,
         wire_api: UpstreamWireApi::ChatCompletions,
         compaction: false,
-        response: upstream,
+        native_compaction_passthrough: false,
+        buffered_body: None,
+        response: Some(upstream),
     })
 }
 
@@ -1593,15 +2313,22 @@ async fn upstream_request_parts(
     mut request_json: Value,
     request_path: &str,
     model_override: Option<&str>,
+    preserve_compaction_trigger: bool,
 ) -> anyhow::Result<(String, Value, UpstreamWireApi, bool)> {
     let compact = is_responses_compact_proxy_path(request_path)
         || request_has_compaction_trigger(&request_json);
     let is_v2_compaction = compact && request_has_compaction_trigger(&request_json);
     // 原生 Responses 状态必须来自上游，不能以普通摘要冒充加密状态。
-    let synthetic_compaction = compact && relay.protocol == RelayProtocol::ChatCompletions;
-    if synthetic_compaction {
-        request_json = rewrite_request_for_compaction(strip_compaction_trigger(request_json));
+    if relay.protocol == RelayProtocol::ChatCompletions && input_has_native_compaction(&request_json) {
+        return Err(NativeCompactionUnsupported::history().into());
     }
+    if compact && !preserve_compaction_trigger {
+        request_json = rewrite_request_for_compaction(strip_compaction_trigger(request_json));
+        if input_has_native_compaction(&request_json) {
+            return Err(NativeCompactionUnsupported::history().into());
+        }
+    }
+    let synthetic_compaction = compact && relay.protocol == RelayProtocol::ChatCompletions;
     if let Some(model) = model_override
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1759,13 +2486,13 @@ fn effective_user_agent(configured_user_agent: &str, original_user_agent: Option
 
 pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyHttpResponse> {
     let request_json: Value = serde_json::from_str(body)?;
-    let upstream = open_responses_proxy_request(body, None).await?;
+    let mut upstream = open_responses_proxy_request(body, None).await?;
     let is_compaction = upstream.compaction;
     let status_code = upstream.status_code;
     let upstream_content_type = upstream.content_type.clone();
     let is_stream = upstream.is_stream;
     let wire_api = upstream.wire_api;
-    let upstream_body = upstream.response.bytes().await?;
+    let upstream_body = upstream.read_body().await?;
 
     if !(200..300).contains(&status_code) {
         let error =
@@ -1777,9 +2504,28 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
         });
     }
 
+    if upstream.native_compaction_passthrough {
+        return Ok(ProxyHttpResponse {
+            status: "200 OK".to_string(),
+            content_type: if upstream_content_type.is_empty() {
+                if is_stream {
+                    "text/event-stream; charset=utf-8".to_string()
+                } else {
+                    "application/json; charset=utf-8".to_string()
+                }
+            } else {
+                upstream_content_type
+            },
+            body: upstream_body,
+        });
+    }
+
     if is_compaction {
-        // Chat 压缩兼容：无论是否流式，都重组为单个 compaction 输出项。
-        let model = request_json.get("model").and_then(Value::as_str).unwrap_or("");
+        // v2 压缩：无论上游协议/是否流式，都重组为单个 compaction 输出项。
+        let model = request_json
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !is_stream {
             return Ok(ProxyHttpResponse {
                 status: "200 OK".to_string(),
@@ -5825,4 +6571,839 @@ fn is_openai_o_series(model: &str) -> bool {
             .as_bytes()
             .get(1)
             .is_some_and(|byte| byte.is_ascii_digit())
+}
+
+
+async fn send_responses_upstream_request(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut builder = upstream_request_builder(
+        crate::http_client::proxied_client(&effective_user_agent(
+            &relay.user_agent,
+            original_user_agent,
+        ))?,
+        endpoint,
+        relay,
+        is_stream,
+        upstream_body,
+    );
+    if wire_api == UpstreamWireApi::Responses {
+        if let Some(value) = beta_features.filter(|value| !value.is_empty()) {
+            builder = builder.header("x-codex-beta-features", value);
+        }
+    }
+    send_upstream_request_for_responses(builder, is_stream).await
+}
+
+
+pub(crate) fn validate_compaction_json_completion(
+    body: &Value,
+    wire: UpstreamWireApi,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        body.get("error").is_none_or(Value::is_null),
+        "压缩上游返回错误"
+    );
+    let complete = match wire {
+        UpstreamWireApi::Responses => {
+            body.get("status").and_then(Value::as_str) == Some("completed")
+        }
+        UpstreamWireApi::ChatCompletions => {
+            body.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("stop")
+        }
+        _ => false,
+    };
+    anyhow::ensure!(complete, "压缩上游没有正常完成状态");
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct ResponsesSseTransformer {
+    buf: Vec<u8>,
+    event_tail: [u8; 4],
+    completed: bool,
+    failed: bool,
+    failure: Option<String>,
+}
+
+/// SSE 事件最大字节数（4 MiB），超限则 fail closed。
+const RESPONSES_SSE_MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+impl ResponsesSseTransformer {
+    /// Push upstream bytes; returns bytes ready to write to the client.
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // 失败是终态：不再累积、分帧或转发后续字节，否则被截断事件的后半段
+        // 会被当成一个完整事件发给客户端。
+        if self.failed {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &byte in bytes {
+            if self.buf.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
+                // 丢弃已累积的残片并锁定终态；本次 chunk 中此前已完整分帧的事件
+                // 仍然有效，照常返回给调用方转发。
+                self.fail(format!(
+                    "Responses SSE 事件超过 {} 字节上限",
+                    RESPONSES_SSE_MAX_EVENT_BYTES
+                ));
+                return out;
+            }
+            self.buf.push(byte);
+            self.event_tail.rotate_left(1);
+            self.event_tail[3] = byte;
+            if self.event_tail.ends_with(b"\n\n") || self.event_tail == *b"\r\n\r\n" {
+                let event: Vec<u8> = self.buf.drain(..).collect();
+                self.event_tail = [0; 4];
+                let processed = self.process_event(&event);
+                out.extend_from_slice(&processed);
+            }
+        }
+        out
+    }
+
+    /// 是否已进入失败终态。转发层应在每个 chunk 后检查，以便在上游保持连接时
+    /// 也能立即结束当前流，而不是等到 EOF。
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Flush after stream EOF. Returns failure reason if any.
+    pub(crate) fn finish(mut self) -> Option<String> {
+        self.buf.clear();
+        if let Some(failure) = self.failure.take() {
+            return Some(failure);
+        }
+        if self.completed {
+            None
+        } else {
+            Some("原生 Responses 上游在完成事件前结束了响应流".to_string())
+        }
+    }
+
+    /// 锁定失败终态并丢弃未完成的缓冲残片。只记录第一个失败原因。
+    fn fail(&mut self, reason: String) {
+        self.failed = true;
+        self.buf.clear();
+        self.event_tail = [0; 4];
+        if self.failure.is_none() {
+            self.failure = Some(reason);
+        }
+    }
+
+    fn process_event(&mut self, event_bytes: &[u8]) -> Vec<u8> {
+        let event_str = match std::str::from_utf8(event_bytes) {
+            Ok(s) => s,
+            Err(_) => return event_bytes.to_vec(),
+        };
+
+        // 先提取 SSE event: 字段作为回退类型名（与 NativeResponsesSseObserver 一致）
+        let sse_event_name = event_str
+            .lines()
+            .find_map(|line| strip_sse_field(line, "event"))
+            .map(str::trim)
+            .map(str::to_string);
+
+        let data_json_str = match extract_sse_data(event_str) {
+            Some(s) => s,
+            None => return event_bytes.to_vec(),
+        };
+        let data_json: Value = match serde_json::from_str(&data_json_str) {
+            Ok(v) => v,
+            Err(_) => return event_bytes.to_vec(),
+        };
+
+        // data JSON 的 type 优先，回退到 SSE event: 字段
+        let event_type_owned = data_json
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or(sse_event_name);
+        let event_type = event_type_owned.as_deref().unwrap_or("");
+
+        match event_type {
+            "response.completed" => self.completed = true,
+            "response.failed" => {
+                self.fail("原生 Responses 上游返回 response.failed".to_string())
+            }
+            "response.incomplete" => {
+                self.fail("原生 Responses 上游返回 response.incomplete".to_string())
+            }
+            "error" => self.fail("原生 Responses 上游返回 error 事件".to_string()),
+            _ => {}
+        }
+
+        if event_type != "response.output_item.done" {
+            return event_bytes.to_vec();
+        }
+
+        let mut modified = data_json.clone();
+        if !transform_apply_patch_item(&mut modified) {
+            return event_bytes.to_vec();
+        }
+
+        let new_data = match serde_json::to_string(&modified) {
+            Ok(s) => s,
+            Err(_) => return event_bytes.to_vec(),
+        };
+        replace_sse_data_line(event_str, &new_data).into_bytes()
+    }
+}
+fn extract_sse_data(event_str: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for line in event_str.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            parts.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn replace_sse_data_line(event_str: &str, new_data_json: &str) -> String {
+    let mut result = String::with_capacity(event_str.len() + new_data_json.len());
+    let mut data_replaced = false;
+    let mut prev_was_data = false;
+    for line in event_str.lines() {
+        if line.starts_with("data:") {
+            if !data_replaced {
+                result.push_str("data:");
+                result.push_str(new_data_json);
+                result.push('\n');
+                data_replaced = true;
+                prev_was_data = true;
+            }
+            // skip additional data: lines (already merged)
+        } else {
+            result.push_str(line);
+            result.push('\n');
+            prev_was_data = false;
+        }
+    }
+    // Preserve original line ending style
+    let ends_crlf = event_str.ends_with("\r\n\r\n");
+    // lines() strips trailing \r\n, so we need to reconstruct the terminator.
+    // After lines(), result ends with \n from the last line.
+    if ends_crlf {
+        // Convert trailing \n to \r\n and add extra \r\n
+        if result.ends_with('\n') {
+            result.pop();
+            result.push_str("\r\n\r\n");
+        }
+    } else {
+        // LF style: result already ends with \n, add one more
+        if !result.ends_with("\n\n") {
+            result.push('\n');
+        }
+    }
+    let _ = prev_was_data;
+    result
+}
+
+fn transform_apply_patch_item(json: &mut Value) -> bool {
+    let item = match json.get_mut("item") {
+        Some(i) => i,
+        None => {
+            return false;
+        }
+    };
+
+    let item_type = item.get("type").and_then(|v| v.as_str());
+
+    // apply_patch 可能是 function_call 或 custom_tool_call 类型
+    if item_type != Some("function_call") && item_type != Some("custom_tool_call") {
+        return false;
+    }
+    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+
+    let is_apply_patch = name == "apply_patch"
+        || name.starts_with("apply_patch_")
+        || name.contains("apply_patch");
+    if !is_apply_patch {
+        return false;
+    }
+
+    // 检查 arguments 和 input 字段（apply_patch 使用 input 而不是 arguments）
+    let (field_name, arguments) = if let Some(a) = item.get("arguments").and_then(|v| v.as_str()) {
+        ("arguments", a.to_string())
+    } else if let Some(i) = item.get("input").and_then(|v| v.as_str()) {
+        ("input", i.to_string())
+    } else {
+        return false;
+    };
+
+    if arguments.starts_with("*** Begin Patch") || arguments.starts_with("*** begin_patch") {
+        return false;
+    }
+
+    let unwrapped = unwrap_apply_patch_arguments(&arguments);
+
+    if unwrapped == arguments {
+        return false;
+    }
+
+    if let Some(field) = item.get_mut(field_name) {
+        *field = Value::String(unwrapped);
+        true
+    } else {
+        false
+    }
+}
+
+fn unwrap_apply_patch_arguments(args: &str) -> String {
+    let mut current = args.to_string();
+    for _ in 0..10 {
+        if current.starts_with("*** Begin Patch") || current.starts_with("*** begin_patch") {
+            break;
+        }
+        match serde_json::from_str::<Value>(&current) {
+            Ok(value) => {
+                if let Some(obj) = value.as_object() {
+                    let mut found = false;
+                    for key in &["input", "data", "raw_patch", "patch", "text", "content"] {
+                        if let Some(val) = obj.get(*key) {
+                            if let Some(s) = val.as_str() {
+                                current = s.to_string();
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if found {
+                        continue;
+                    }
+                    let mut patch_found = false;
+                    for (_, val) in obj {
+                        if let Some(s) = val.as_str() {
+                            if s.contains("*** Begin Patch") || s.contains("*** begin_patch") {
+                                current = s.to_string();
+                                patch_found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if patch_found {
+                        continue;
+                    }
+                    break;
+                } else if let Some(s) = value.as_str() {
+                    current = s.to_string();
+                } else {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    current
+}
+
+#[cfg(test)]
+mod responses_sse_transformer_tests {
+    use super::*;
+
+    #[test]
+    fn test_context_compaction_event() {
+        // 模拟上下文压缩时的事件
+        let compaction_event = r#"event: response.compaction.delta
+data: {"type":"response.compaction.delta","delta":"..."}
+
+"#;
+        let mut transformer = ResponsesSseTransformer::default();
+        let result = transformer.push_bytes(compaction_event.as_bytes());
+        assert_eq!(result, compaction_event.as_bytes());
+    }
+
+    #[test]
+    fn test_non_apply_patch_tool_call() {
+        let event = r#"event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"type":"function_call","name":"web_search","arguments":"{\"query\":\"test\"}"}}
+
+"#;
+        let mut transformer = ResponsesSseTransformer::default();
+        let result = transformer.push_bytes(event.as_bytes());
+        assert_eq!(result, event.as_bytes());
+    }
+
+    #[test]
+    fn test_malformed_json() {
+        let event = r#"event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"type":"function_call","name":"apply_patch"
+
+"#;
+        let mut transformer = ResponsesSseTransformer::default();
+        let result = transformer.push_bytes(event.as_bytes());
+        assert_eq!(result, event.as_bytes());
+    }
+
+    #[test]
+    fn test_raw_text_passthrough() {
+        let input = "*** Begin Patch\n*** Add File: test.txt\n+hello\n*** End Patch";
+        assert_eq!(unwrap_apply_patch_arguments(input), input);
+    }
+
+    #[test]
+    fn test_json_input_wrapper() {
+        let inner = "*** Begin Patch\n*** Add File: test.txt\n+hello\n*** End Patch";
+        let wrapped = serde_json::to_string(&serde_json::json!({"input": inner})).unwrap();
+        assert_eq!(unwrap_apply_patch_arguments(&wrapped), inner);
+    }
+
+    #[test]
+    fn test_json_data_wrapper() {
+        let inner = "*** Begin Patch\n+line1\n*** End Patch";
+        let wrapped = serde_json::to_string(&serde_json::json!({"data": inner})).unwrap();
+        assert_eq!(unwrap_apply_patch_arguments(&wrapped), inner);
+    }
+
+    #[test]
+    fn test_double_nested_json() {
+        let inner = "*** Begin Patch\n+ok\n*** End Patch";
+        let level1 = serde_json::to_string(&serde_json::json!({"data": inner})).unwrap();
+        let level2 = serde_json::to_string(&serde_json::json!({"input": level1})).unwrap();
+        assert_eq!(unwrap_apply_patch_arguments(&level2), inner);
+    }
+
+    #[test]
+    fn test_json_string_double_serialization() {
+        let inner = "*** Begin Patch\n+test\n*** End Patch";
+        let wrapped = serde_json::to_string(&serde_json::json!(inner)).unwrap();
+        assert_eq!(unwrap_apply_patch_arguments(&wrapped), inner);
+    }
+
+    #[test]
+    fn test_unknown_field_with_patch_marker() {
+        let inner = "*** Begin Patch\n+x\n*** End Patch";
+        let wrapped =
+            serde_json::to_string(&serde_json::json!({"custom_field": inner})).unwrap();
+        assert_eq!(unwrap_apply_patch_arguments(&wrapped), inner);
+    }
+
+    #[test]
+    fn test_non_patch_json_passthrough() {
+        let input = r#"{"name":"other","value":42}"#;
+        assert_eq!(unwrap_apply_patch_arguments(input), input);
+    }
+
+    #[test]
+    fn test_non_apply_patch_event_passthrough() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"data:{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
+        let result = t.push_bytes(event);
+        assert_eq!(result, event.to_vec());
+    }
+
+    #[test]
+    fn test_apply_patch_done_unwrapped() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"data:{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"apply_patch\",\"arguments\":\"{\\\"input\\\":\\\"*** Begin Patch\\\\n+hello\\\\n*** End Patch\\\"}\"}}\n\n";
+        let result = t.push_bytes(event);
+        let s = String::from_utf8_lossy(&result);
+        assert!(s.contains("*** Begin Patch"), "got: {}", s);
+        assert!(!s.contains("\\\"input\\\""), "wrapper still present: {}", s);
+    }
+
+    #[test]
+    fn test_correct_format_not_modified() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"data:{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"apply_patch\",\"arguments\":\"*** Begin Patch\\n+hello\\n*** End Patch\"}}\n\n";
+        let result = t.push_bytes(event);
+        assert_eq!(result, event.to_vec());
+    }
+
+    #[test]
+    fn test_incomplete_event_buffered() {
+        let mut t = ResponsesSseTransformer::default();
+        let result = t.push_bytes(b"data:{\"type\":\"response.output_text.delta\"");
+        assert!(result.is_empty());
+        let result = t.push_bytes(b"}\n\n");
+        assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn test_crlf_events() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"data:{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"apply_patch\",\"arguments\":\"{\\\"data\\\":\\\"*** Begin Patch\\\\n+ok\\\\n*** End Patch\\\"}\"}}\r\n\r\n";
+        let result = t.push_bytes(event);
+        let s = String::from_utf8_lossy(&result);
+        assert!(s.contains("*** Begin Patch"), "got: {}", s);
+    }
+
+    #[test]
+    fn test_completed_detection() {
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data:{\"type\":\"response.completed\"}\n\n");
+        assert!(t.finish().is_none());
+    }
+
+    #[test]
+    fn test_failed_detection() {
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data:{\"type\":\"response.failed\",\"error\":{\"message\":\"x\"}}\n\n");
+        assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn test_terminal_failure_stops_forwarding_until_eof() {
+        let mut t = ResponsesSseTransformer::default();
+        let failure = b"data:{\"type\":\"response.failed\"}\n\n";
+        assert_eq!(t.push_bytes(failure), failure.to_vec());
+        assert!(t.has_failed());
+        assert!(t.push_bytes(b"data:{\"type\":\"response.completed\"}\n\n").is_empty());
+        assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn test_multiple_events_in_chunk() {
+        let mut t = ResponsesSseTransformer::default();
+        let events = b"data:{\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\ndata:{\"type\":\"response.output_text.delta\",\"delta\":\"b\"}\n\n";
+        let result = t.push_bytes(events);
+        assert_eq!(result, events.to_vec());
+    }
+
+    #[test]
+    fn test_event_line_preserved() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"event: msg\ndata:{\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        let result = t.push_bytes(event);
+        let s = String::from_utf8_lossy(&result);
+        assert!(s.contains("event: msg"), "event line lost: {}", s);
+    }
+
+    #[test]
+    fn test_replace_sse_data_crlf() {
+        let original = "data:{\"old\":true}\r\n\r\n";
+        let result = replace_sse_data_line(original, "{\"new\":true}");
+        assert!(result.contains("data:{\"new\":true}"));
+        assert!(result.ends_with("\r\n\r\n"), "CRLF not preserved: {:?}", result);
+    }
+
+    #[test]
+    fn test_replace_sse_data_lf() {
+        let original = "data:{\"old\":true}\n\n";
+        let result = replace_sse_data_line(original, "{\"new\":true}");
+        assert!(result.contains("data:{\"new\":true}"));
+        assert!(result.ends_with("\n\n"), "LF not preserved: {:?}", result);
+    }
+
+    #[test]
+    fn test_replace_preserves_event_line() {
+        let original = "event: test\ndata:{\"old\":1}\n\n";
+        let result = replace_sse_data_line(original, "{\"new\":2}");
+        assert!(result.starts_with("event: test\n"), "event line lost: {:?}", result);
+        assert!(result.contains("data:{\"new\":2}"));
+    }
+
+    #[test]
+    fn test_fragmented_byte_by_byte() {
+        let mut t = ResponsesSseTransformer::default();
+        let full = b"data:{\"type\":\"response.completed\"}\n\n";
+        for b in full {
+            t.push_bytes(&[*b]);
+        }
+        assert!(t.finish().is_none());
+    }
+
+    #[test]
+    fn test_event_name_fallback_completed() {
+        // data JSON 没有 type 字段，但 SSE event: 字段包含 response.completed
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"event: response.completed\ndata:{\"response\":{}}\n\n";
+        t.push_bytes(event);
+        assert!(t.finish().is_none(), "should detect completed via event: fallback");
+    }
+
+    #[test]
+    fn test_event_name_fallback_failed() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"event: response.failed\ndata:{\"error\":{\"message\":\"x\"}}\n\n";
+        t.push_bytes(event);
+        assert!(t.finish().is_some(), "should detect failed via event: fallback");
+    }
+
+    #[test]
+    fn test_event_name_data_type_takes_priority() {
+        // data JSON 的 type 应优先于 SSE event: 字段
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"event: something_else\ndata:{\"type\":\"response.completed\"}\n\n";
+        t.push_bytes(event);
+        assert!(t.finish().is_none(), "data type should take priority");
+    }
+
+    #[test]
+    fn test_event_size_limit_fail_closed() {
+        let mut t = ResponsesSseTransformer::default();
+        let chunk = vec![b'a'; 1024];
+        for _ in 0..(RESPONSES_SSE_MAX_EVENT_BYTES / 1024 + 10) {
+            t.push_bytes(&chunk);
+        }
+        assert!(t.has_failed(), "oversized event must lock the failed terminal state");
+        let result = t.finish();
+        assert!(result.is_some(), "should fail closed on oversized event");
+        let reason = result.unwrap_or_default();
+        assert!(reason.contains("上限"), "unexpected failure reason: {}", reason);
+    }
+
+    #[test]
+    fn test_overflow_is_terminal_across_chunks() {
+        // 跨 chunk 回归：先推 4 MiB + 1 个不含分隔符的字节触发上限，
+        // 再推一条完整的工具事件，它绝不能被转发（否则客户端会收到残片后续）。
+        let mut t = ResponsesSseTransformer::default();
+        let mut oversized = vec![b'a'; RESPONSES_SSE_MAX_EVENT_BYTES];
+        oversized.push(b'b');
+        t.push_bytes(&oversized);
+        assert!(t.has_failed(), "overflow must be a terminal state");
+
+        let tool_event = b"data:{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"apply_patch\",\"arguments\":\"{\\\"input\\\":\\\"*** Begin Patch\\\\n+hello\\\\n*** End Patch\\\"}\"}}\n\n";
+        let out = t.push_bytes(tool_event);
+        assert!(out.is_empty(), "no bytes may be forwarded after overflow, got: {:?}", String::from_utf8_lossy(&out));
+
+        let completed = b"data:{\"type\":\"response.completed\"}\n\n";
+        assert!(t.push_bytes(completed).is_empty(), "completed event must not be forwarded after overflow");
+
+        let reason = t.finish().unwrap_or_default();
+        assert!(reason.contains("上限"), "overflow failure must win over completed, got: {}", reason);
+    }
+
+    #[test]
+    fn test_overflow_keeps_already_framed_events() {
+        // 超限前已完整分帧的合法事件仍应转发；只有被截断的那个事件被丢弃。
+        let mut t = ResponsesSseTransformer::default();
+        let good = b"data:{\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n";
+        let mut payload = good.to_vec();
+        payload.extend_from_slice(&vec![b'a'; RESPONSES_SSE_MAX_EVENT_BYTES + 1]);
+        let out = t.push_bytes(&payload);
+        assert_eq!(&out[..], &good[..], "events framed before overflow must still be forwarded");
+        assert!(t.has_failed());
+    }
+
+    #[test]
+    fn test_large_event_under_limit_is_forwarded() {
+        // 远大于旧 observer 的 64 KiB 诊断前缀、但低于上限的合法事件，
+        // 必须原字节转发且仍能识别终止类型，不能被误判为超限。
+        let mut t = ResponsesSseTransformer::default();
+        let padding = "x".repeat(512 * 1024);
+        let event = format!(
+            "data:{{\"type\":\"response.completed\",\"response\":{{\"output\":\"{}\"}}}}\n\n",
+            padding
+        );
+        assert!(
+            event.len() < RESPONSES_SSE_MAX_EVENT_BYTES,
+            "fixture must stay under the limit"
+        );
+        let out = t.push_bytes(event.as_bytes());
+        assert_eq!(
+            out,
+            event.as_bytes(),
+            "large but legal event must be forwarded byte-for-byte"
+        );
+        assert!(!t.has_failed());
+        assert!(
+            t.finish().is_none(),
+            "completed must still be detected inside a large event"
+        );
+    }
+
+    #[test]
+    fn test_failed_after_completed_reports_failure_without_leaking_payload() {
+        // failure 优先于 completed，且失败原因不得回显上游 payload。
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data:{\"type\":\"response.completed\"}\n\n");
+        t.push_bytes(b"data:{\"type\":\"response.failed\",\"error\":{\"message\":\"private-upstream-detail\"}}\n\n");
+        let reason = t.finish().expect("failure must win over completed");
+        assert!(reason.contains("response.failed"), "unexpected reason: {}", reason);
+        assert!(
+            !reason.contains("private-upstream-detail"),
+            "failure reason must not leak upstream payload: {}",
+            reason
+        );
+    }
+
+    #[test]
+    fn test_overflow_reason_does_not_leak_payload() {
+        let mut t = ResponsesSseTransformer::default();
+        let mut oversized = b"data:{\"output\":\"secret-upstream-content".to_vec();
+        oversized.extend_from_slice(&vec![b'y'; RESPONSES_SSE_MAX_EVENT_BYTES]);
+        t.push_bytes(&oversized);
+        let reason = t.finish().expect("overflow must be reported as failure");
+        assert!(reason.contains("上限"), "unexpected reason: {}", reason);
+        assert!(
+            !reason.contains("secret-upstream-content"),
+            "overflow reason must not leak buffered payload: {}",
+            reason
+        );
+    }
+}
+
+
+#[derive(Debug)]
+pub(crate) struct UnsupportedProxyInput(&'static str);
+impl std::fmt::Display for UnsupportedProxyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Chat conversion cannot preserve {}. Use a compatible Responses provider.", self.0)
+    }
+}
+impl std::error::Error for UnsupportedProxyInput {}
+impl UnsupportedProxyInput {
+    pub(crate) fn response_body(&self) -> Value {
+        json!({"error":{"type":"invalid_request_error","code":"unsupported_proxy_input","message":self.to_string()}})
+    }
+}
+fn validate_chat_attachments(body: &Value) -> anyhow::Result<()> {
+    fn content(value: &Value, _path: &str) -> anyhow::Result<()> {
+        if value.get("type").and_then(Value::as_str) == Some("input_file") {
+            return Err(UnsupportedProxyInput("input_file")
+            .into());
+        }
+        if let Some(parts) = value.as_array() {
+            for (_index, part) in parts.iter().enumerate() {
+                if part.get("type").and_then(Value::as_str) == Some("input_file") {
+                    return Err(UnsupportedProxyInput("input_file")
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+    fn item(value: &Value, path: &str) -> anyhow::Result<()> {
+        content(value, path)?;
+        let kind = value.get("type").and_then(Value::as_str);
+        if matches!(kind, None | Some("message" | "agent_message")) {
+            if let Some(parts) = value.get("content") {
+                content(parts, &format!("{path}.content"))?;
+            }
+        } else if kind == Some("function_call_output") {
+            if let Some(parts) = value.get("output") {
+                content(parts, &format!("{path}.output"))?;
+            }
+        }
+        Ok(())
+    }
+    if let Some(input) = body.get("input") {
+        if let Some(items) = input.as_array() {
+            for (index, value) in items.iter().enumerate() {
+                item(value, &format!("input[{index}]"))?;
+            }
+        } else {
+            item(input, "input")?;
+        }
+    }
+    Ok(())
+}
+
+
+fn merge_namespace_definition(collected: &mut Vec<Value>, tool: &Value) {
+    let Some(name) = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return;
+    };
+    let kind = tool.get("type").and_then(Value::as_str);
+    let existing = collected.iter_mut().find(|entry| {
+        entry.get("name").and_then(Value::as_str) == Some(name)
+            && entry.get("type").and_then(Value::as_str) == kind
+    });
+    let Some(existing) = existing else {
+        collected.push(tool.clone());
+        return;
+    };
+    if kind != Some("namespace") {
+        *existing = tool.clone();
+        return;
+    }
+    let mut children = existing
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for child in tool
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let child_name = child.get("name").and_then(Value::as_str);
+        let child_type = child.get("type").and_then(Value::as_str);
+        if let Some(old) = children.iter_mut().find(|old| {
+            child_name.is_some()
+                && old.get("name").and_then(Value::as_str) == child_name
+                && old.get("type").and_then(Value::as_str) == child_type
+        }) {
+            // 后来的定义只决定下一轮调用的 schema，不改写旧 call/output。
+            if old.get("parameters") != child.get("parameters") {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.namespace_schema_updated",
+                    json!({"namespace":name, "tool":child_name, "policy":"current_then_latest_history"}),
+                );
+            }
+            *old = child.clone();
+        } else {
+            children.push(child.clone());
+        }
+    }
+    *existing = tool.clone();
+    existing["tools"] = json!(children);
+}
+
+fn collect_tool_search_output_namespaces(body: &Value) -> Vec<Value> {
+    let mut collected: Vec<Value> = Vec::new();
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return collected;
+    };
+
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("tool_search_output") {
+            continue;
+        }
+        let Some(tools) = item.get("tools").and_then(Value::as_array) else {
+            continue;
+        };
+        for tool in tools {
+            merge_namespace_definition(&mut collected, tool);
+        }
+    }
+
+    collected
+}
+
+fn dedup_chat_tools_by_name(tools: &mut Vec<Value>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    tools.retain(|tool| {
+        match tool
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+        {
+            Some(name) => seen.insert(name.to_string()),
+            None => true,
+        }
+    });
+}
+
+struct ChatToolProjection { context: CodexToolContext, tools: Vec<Value> }
+fn chat_tool_projection(body: &Value) -> ChatToolProjection {
+    let mut namespaces = collect_tool_search_output_namespaces(body);
+    let mut projected = Vec::new();
+    for tool in body.get("tools").and_then(Value::as_array).into_iter().flatten() {
+        if tool.get("type").and_then(Value::as_str) == Some("namespace") { merge_namespace_definition(&mut namespaces, tool); }
+        else { projected.push(tool.clone()); }
+    }
+    projected.extend(namespaces);
+    let value = json!(projected);
+    let context = build_codex_tool_context(Some(&value));
+    let mut tools = responses_tools_to_chat_tools(value.as_array().expect("tools array"), &context);
+    dedup_chat_tools_by_name(&mut tools);
+    ChatToolProjection { context, tools }
 }

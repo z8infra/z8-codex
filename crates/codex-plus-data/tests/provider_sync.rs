@@ -846,7 +846,7 @@ fn provider_sync_reports_rollback_when_rewrite_write_fails() {
         progress.push(event);
     });
 
-    assert_eq!(result.status, ProviderSyncStatus::Skipped);
+    assert_eq!(result.status, ProviderSyncStatus::Failed);
     assert_eq!(fs::read(&first_rollout).unwrap(), original_first_rollout);
     assert!(progress
         .iter()
@@ -899,8 +899,9 @@ fn provider_sync_continues_rollback_after_a_conflicted_rollout() {
     });
 
     assert!(conflicted);
-    assert_eq!(result.status, ProviderSyncStatus::PartialCommitPossible);
-    assert!(result.message.contains("会话文件回滚也未完成"));
+    assert_eq!(result.status, ProviderSyncStatus::PartialFailure);
+    assert!(!result.recovery_errors.is_empty());
+    assert!(result.recovery_journal_path.as_ref().unwrap().is_file());
     assert!(!result.message.contains(&home.to_string_lossy().to_string()));
     assert_eq!(fs::read(&first_rollout).unwrap(), original_first_rollout);
     assert_eq!(fs::read(&conflicted_rollout).unwrap(), external_contents);
@@ -910,7 +911,7 @@ fn provider_sync_continues_rollback_after_a_conflicted_rollout() {
 }
 
 #[test]
-fn provider_sync_later_sqlite_failure_leaves_earlier_commit_and_restores_rollout() {
+fn provider_sync_later_sqlite_failure_compensates_earlier_commit_and_preserves_later_writers() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join(".codex");
     let sqlite_dir = home.join("sqlite");
@@ -934,14 +935,16 @@ fn provider_sync_later_sqlite_failure_leaves_earlier_commit_and_restores_rollout
     drop(db);
 
     let failed = run_provider_sync(Some(&home));
-    assert_eq!(json!(failed.status), "partial_commit_possible", "{failed:?}");
-    assert!(failed.message.contains("索引可能部分更新"));
+    assert_eq!(json!(failed.status), "failed", "{failed:?}");
+    assert!(failed.recovery_errors.is_empty());
+    assert!(failed.recovery_journal_path.as_ref().unwrap().is_file());
+    assert_eq!(failed.database_outcomes[0].restored_rows, 1);
     assert!(!failed.message.contains("fixture later database failure"));
     assert!(!failed.message.contains(&home.to_string_lossy().to_string()));
     assert_eq!(failed.sqlite_rows_updated, 0);
-    assert!(failed.backup_dir.is_none());
+    assert!(failed.backup_dir.as_ref().unwrap().is_dir());
     assert_eq!(fs::read(&rollout).unwrap(), original_rollout);
-    assert_eq!(provider_for_thread(&first_db, "thread-1"), "apigather");
+    assert_eq!(provider_for_thread(&first_db, "thread-1"), "openai");
     assert_eq!(provider_for_thread(&later_db, "thread-1"), "openai");
     let backup_dir = fs::read_dir(home.join("backups_state/provider-sync"))
         .unwrap()
@@ -1820,7 +1823,7 @@ fn provider_sync_catalog_insert_failure_rolls_back_prior_pruning_in_same_db() {
     let before_rollouts = rollout_files_snapshot(&rollout_dir);
 
     let result = run_provider_sync(Some(&home));
-    assert_eq!(result.status, ProviderSyncStatus::PartialCommitPossible);
+    assert_eq!(result.status, ProviderSyncStatus::Failed);
     assert_eq!(catalog_rows_snapshot(&catalog_db), before_catalog);
     assert_eq!(rollout_files_snapshot(&rollout_dir), before_rollouts);
 }
@@ -1883,7 +1886,7 @@ fn provider_sync_audits_catalog_only_sessions_without_claiming_recovery() {
 }
 
 #[test]
-fn provider_sync_continues_when_repair_audit_backup_root_is_not_directory() {
+fn provider_sync_blocks_when_recovery_namespace_is_not_a_directory() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join(".codex");
     let sqlite_dir = home.join("sqlite");
@@ -1903,7 +1906,7 @@ fn provider_sync_continues_when_repair_audit_backup_root_is_not_directory() {
 
     assert_eq!(
         result.status,
-        ProviderSyncStatus::Synced,
+        ProviderSyncStatus::PartialFailure,
         "{}",
         result.message
     );
@@ -3131,7 +3134,7 @@ fn provider_sync_backup_metadata_contains_reference_fields_and_managed_marker() 
     let metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(backup_dir.join("metadata.json")).unwrap())
             .unwrap();
-    assert_eq!(metadata["version"], 1);
+    assert_eq!(metadata["version"], 2);
     assert_eq!(metadata["namespace"], "provider-sync");
     assert_eq!(metadata["codexHome"], home.to_string_lossy().to_string());
     assert_eq!(metadata["targetProvider"], "apigather");
@@ -3365,8 +3368,9 @@ fn provider_sync_restores_rollout_first_line_when_later_step_fails() {
 
     let result = run_provider_sync(Some(&home));
 
-    assert_eq!(result.status, ProviderSyncStatus::PartialCommitPossible);
-    assert!(result.message.contains("索引可能部分更新"));
+    assert_eq!(result.status, ProviderSyncStatus::Failed);
+    assert!(result.recovery_errors.is_empty());
+    assert!(result.recovery_journal_path.as_ref().unwrap().is_file());
     assert_eq!(fs::read(&rollout).unwrap(), original_rollout);
 }
 
@@ -3402,7 +3406,7 @@ fn provider_sync_rolls_back_sqlite_provider_update_when_later_update_fails() {
 
     let result = run_provider_sync(Some(&home));
 
-    assert_eq!(result.status, ProviderSyncStatus::PartialCommitPossible);
+    assert_eq!(result.status, ProviderSyncStatus::Failed);
     let db = Connection::open(home.join("state_5.sqlite")).unwrap();
     let row = db
         .query_row(

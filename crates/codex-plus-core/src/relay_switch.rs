@@ -119,13 +119,13 @@ fn backfill_profile_before_switch(
         .relay_profiles
         .iter_mut()
         .find(|profile| profile.id == previous_active_relay_id)
-        .with_context(|| "当前供应商已不在配置列表中，已停止切换以避免覆盖用户改动。")?;
+        .with_context(|| format!("当前供应商（{previous_active_relay_id}）已不在配置列表中，已停止切换以避免覆盖用户改动。"))?;
     backfill_relay_profile_from_home_with_common(
         home,
         profile,
         &mut settings.relay_context_config_contents,
     )
-    .with_context(|| "回填当前供应商配置失败")
+    .with_context(|| format!("回填当前供应商配置失败（供应商：{previous_active_relay_id}）；请检查配置读取权限和 TOML/JSON 格式"))
 }
 
 fn apply_selected_relay_profile(

@@ -2,6 +2,7 @@ pub mod backup;
 pub mod markdown;
 pub mod provider_sync;
 pub mod storage;
+mod sync_journal;
 
 pub use backup::BackupStore;
 pub use markdown::{MarkdownExportService, export_markdown_from_paths};
@@ -19,3 +20,5 @@ pub use provider_sync::{
     try_acquire_provider_sync_lifecycle_guard, validate_provider_sync_target,
 };
 pub use storage::{LocalSession, SQLiteStorageAdapter, delete_local_from_paths};
+
+pub use provider_sync::{ProviderSyncDatabaseOutcome, recover_provider_sync_from_backup, pending_recovery_journal};

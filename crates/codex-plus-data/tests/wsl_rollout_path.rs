@@ -186,9 +186,7 @@ fn relative_rollout_never_deletes_a_file_from_the_process_working_directory() {
     assert_eq!(deleted.status, DeleteStatus::Failed, "{}", deleted.message);
     assert!(deleted.message.contains("路径无法安全解析"));
     assert_eq!(fs::read_to_string(&rollout).unwrap(), "preserve this local file\n");
-    assert_eq!(thread_count(&db_path), 0);
-    let restored = adapter.undo(deleted.undo_token.as_deref().unwrap());
-    assert_eq!(restored.status, DeleteStatus::Undone, "{}", restored.message);
+    assert!(deleted.undo_token.is_none(), "preflight failure must not delete database rows");
     assert_eq!(thread_count(&db_path), 1);
     assert_eq!(fs::read_to_string(&rollout).unwrap(), "preserve this local file\n");
 }
@@ -209,8 +207,7 @@ fn non_file_read_failure_is_reported_and_keeps_the_database_undoable() {
     assert_eq!(deleted.status, DeleteStatus::Failed, "{}", deleted.message);
     assert!(deleted.message.contains("读取失败"));
     assert_eq!(fs::read_to_string(&child).unwrap(), "preserve\n");
-    let restored = adapter.undo(deleted.undo_token.as_deref().unwrap());
-    assert_eq!(restored.status, DeleteStatus::Undone, "{}", restored.message);
+    assert!(deleted.undo_token.is_none(), "preflight failure must not delete database rows");
     assert_eq!(thread_count(&db_path), 1);
     assert_eq!(fs::read_to_string(&child).unwrap(), "preserve\n");
 }

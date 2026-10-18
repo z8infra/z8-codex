@@ -2667,12 +2667,14 @@ fn provider_sync_command_result(sync: codex_plus_data::ProviderSyncResult) -> Co
     );
     let failure_message = if matches!(
         &sync.status,
-        codex_plus_data::ProviderSyncStatus::PartialCommitPossible
+        codex_plus_data::ProviderSyncStatus::PartialCommitPossible | codex_plus_data::ProviderSyncStatus::PartialFailure
     ) {
         format!(
             "历史会话修复可能部分完成：{} 请先核查历史会话列表、Provider 配置和保留的备份，再决定是否重试。",
             sync.message
         )
+    } else if matches!(&sync.status, codex_plus_data::ProviderSyncStatus::Failed) {
+        format!("历史会话修复失败，已尝试回滚：{}", sync.message)
     } else {
         format!("历史会话修复未执行：{}", sync.message)
     };
@@ -2692,6 +2694,9 @@ fn provider_sync_command_result(sync: codex_plus_data::ProviderSyncResult) -> Co
         "repairAudit": sync.repair_audit,
         "backupDir": sync.backup_dir,
         "syncMessage": sync.message,
+        "recoveryJournalPath": sync.recovery_journal_path,
+        "recoveryErrors": sync.recovery_errors,
+        "databaseOutcomes": sync.database_outcomes,
     });
     if succeeded {
         ok(&success_message, payload)
@@ -3299,7 +3304,10 @@ async fn perform_update_inner(
         );
     };
     let download_dir = codex_plus_core::paths::default_app_state_dir().join("updates");
-    match codex_plus_core::update::perform_update(&release, &download_dir).await {
+    let emitter = app.clone();
+    match codex_plus_core::update::perform_update_with_progress(&release, &download_dir, move |progress| {
+        if let Some(app) = emitter.as_ref() { let _ = app.emit("update-progress", progress); }
+    }).await {
         Ok(result) => {
             // The installer replaces the manager executable as well as the
             // launcher. Exit this process after the command response has had
@@ -5938,6 +5946,9 @@ mod tests {
             updated_workspace_roots: 0,
             encrypted_content_warning: None,
             repair_audit: codex_plus_data::ProviderSyncAudit::default(),
+            recovery_journal_path: None,
+            recovery_errors: Vec::new(),
+            database_outcomes: Vec::new(),
         }
     }
 

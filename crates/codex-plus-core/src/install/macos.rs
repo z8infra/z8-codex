@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::fs;
 #[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use super::{
@@ -78,8 +78,20 @@ fn is_bundle_macos_target(target: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn install_app_bundles(options: &InstallOptions) -> anyhow::Result<()> {
-    write_bundle(&build_app_bundle(options, false))?;
-    write_bundle(&build_app_bundle(options, true))?;
+    let bundles = [
+        build_app_bundle(options, false),
+        build_app_bundle(options, true),
+    ];
+    // 两个入口都先检查，避免缺少另一份二进制时已经改动了第一个 app。
+    let preserve = [
+        preserve_installed_bundle(&bundles[0])?,
+        preserve_installed_bundle(&bundles[1])?,
+    ];
+    for (bundle, preserve) in bundles.iter().zip(preserve) {
+        if !preserve {
+            write_bundle(bundle)?;
+        }
+    }
     Ok(())
 }
 
@@ -116,7 +128,7 @@ fn write_bundle(bundle: &MacosAppBundle) -> anyhow::Result<()> {
     if let (Some(source), Some(target_name)) = (&bundle.binary_source, &bundle.binary_target_name) {
         validate_binary_source(source)?;
         let target = macos.join(target_name);
-        if source != &target {
+        if !paths_refer_to_same_file(source, &target) {
             fs::copy(source, &target)?;
         }
         validate_binary_source(&target)?;
@@ -245,5 +257,81 @@ fn bundle_identifier(identifier_suffix: &str) -> &'static str {
         MANAGER_BUNDLE_ID
     } else {
         SILENT_BUNDLE_ID
+    }
+}
+
+
+#[cfg(target_os = "macos")]
+fn preserve_installed_bundle(bundle: &MacosAppBundle) -> anyhow::Result<bool> {
+    let source = bundle
+        .binary_source
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("macOS bundle is missing its binary source"))?;
+    validate_binary_source(source)?;
+    let contents = bundle.app_path.join("Contents");
+    let executable = contents
+        .join("MacOS")
+        .join(executable_name_from_plist(&bundle.info_plist));
+    // DMG 的入口本身就是 Mach-O。不能把正在运行的入口覆成脚本，也不能
+    // 重写已签名 app 的 plist/资源（issue #2410）。路径别名也要按同一文件处理。
+    if paths_refer_to_same_file(source, &executable) {
+        if !contents.join("Info.plist").is_file() {
+            anyhow::bail!(
+                "macOS app 缺少 Info.plist，请重新安装：{}",
+                bundle.app_path.display()
+            );
+        }
+        return Ok(true);
+    }
+    if contents.join("_CodeSignature").exists() {
+        anyhow::bail!(
+            "无法安全重建已签名 macOS app，请重新安装：{}",
+            bundle.app_path.display()
+        );
+    }
+    Ok(false)
+}
+
+
+#[cfg(target_os = "macos")]
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
+
+#[cfg(all(test, target_os = "macos"))]
+mod preservation_tests {
+    use super::*;
+    #[test]
+    fn installed_entry_and_signed_resources_are_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("fixture.app");
+        let executable = app.join("Contents/MacOS/CodexPlusPlus");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, vec![0u8; 1024]).unwrap();
+        fs::write(app.join("Contents/Info.plist"), b"signed-original").unwrap();
+        fs::create_dir(app.join("Contents/_CodeSignature")).unwrap();
+        let bundle = MacosAppBundle { app_path: app.clone(),
+            info_plist: "<key>CFBundleExecutable</key><string>CodexPlusPlus</string>".into(),
+            launch_script: String::new(), binary_source: Some(executable.clone()), binary_target_name: None };
+        assert!(preserve_installed_bundle(&bundle).unwrap());
+        assert_eq!(fs::read(app.join("Contents/Info.plist")).unwrap(), b"signed-original");
+        let external = temp.path().join("replacement");
+        fs::write(&external, vec![1u8; 1024]).unwrap();
+        let external_bundle = MacosAppBundle { binary_source: Some(external), ..bundle };
+        assert!(preserve_installed_bundle(&external_bundle).is_err());
+    }
+    #[test]
+    fn both_entrypoints_are_preflighted_before_the_first_app_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        fs::write(&launcher, vec![0u8; 1024]).unwrap();
+        let options = InstallOptions { install_root: Some(temp.path().to_path_buf()),
+            launcher_path: Some(launcher), manager_path: Some(temp.path().join("missing")), ..Default::default() };
+        assert!(install_app_bundles(&options).is_err());
+        assert!(!build_app_bundle(&options, false).app_path.exists());
     }
 }

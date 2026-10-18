@@ -116,9 +116,11 @@
     // Bump this marker whenever the boot-time i18n patch changes. A previous
     // failed patch must not suppress the one guarded reload needed to apply a
     // corrected patch on an already-used profile.
-    const i18nPatchVersion = "4";
+    const i18nPatchVersion = "5";
     const patchedStatsigClients = new WeakSet();
     const patchedStatsigRoots = new WeakMap();
+    const patchedI18nLayers = new WeakMap();
+    const patchedLayerMethods = new WeakMap();
 
     const readManagedLocale = () => {
       try {
@@ -355,8 +357,61 @@
       return clients.filter((client, index, array) => client && typeof client === "object" && array.indexOf(client) === index);
     };
 
+    // Upstream be62bc16 / #2329: the host UI reads a Statsig Layer, not
+    // DynamicConfig. Patch both channels while preserving unrelated layers.
+    const patchI18nLayer = (layer) => {
+      if (!layer || typeof layer !== "object") return layer;
+      if (patchedI18nLayers.has(layer)) return patchedI18nLayers.get(layer);
+      const value = layer.__value && typeof layer.__value === "object"
+        ? layer.__value
+        : layer.value && typeof layer.value === "object" ? layer.value : {};
+      const nextValue = { ...value, enable_i18n: true, locale_source: "SYSTEM" };
+      const originalGet = typeof layer.get === "function" ? layer.get.bind(layer) : null;
+      const get = (key, fallback) => {
+        if (key === "enable_i18n") return true;
+        if (key === "locale_source") return "SYSTEM";
+        return originalGet ? originalGet(key, fallback) : nextValue[key] ?? fallback;
+      };
+      let result = layer;
+      try {
+        layer.__value = nextValue;
+        layer.value = nextValue;
+        layer.get = get;
+      } catch {
+        // Frozen SDK evaluations still need a patched return value.
+        result = { ...layer, __value: nextValue, value: nextValue, get };
+      }
+      if (result.get !== get) result = { ...layer, __value: nextValue, value: nextValue, get };
+      patchedI18nLayers.set(layer, result);
+      patchedI18nLayers.set(result, result);
+      return result;
+    };
+
+    const patchLayerChannels = (client) => {
+      let methods = patchedLayerMethods.get(client);
+      if (!methods) {
+        methods = new Map();
+        patchedLayerMethods.set(client, methods);
+      }
+      for (const method of ["getLayer", "_getLayerImpl"]) {
+        const current = client[method];
+        if (typeof current !== "function" || methods.get(method) === current) continue;
+        const patched = function (name, ...args) {
+          const result = current.call(this, name, ...args);
+          return String(name) === "72216192" ? patchI18nLayer(result) : result;
+        };
+        try { client[method] = patched; } catch { continue; }
+        if (client[method] === patched) {
+          methods.set(method, patched);
+          noteI18nConfigPatched();
+          emitStatsigValuesUpdated(client);
+        }
+      }
+    };
+
     const patchStatsigClient = (client) => {
       if (!client || typeof client !== "object") return;
+      patchLayerChannels(client);
       if (typeof client.getDynamicConfig !== "function") return;
       if (!patchedStatsigClients.has(client)) {
         const originalGetDynamicConfig = client.getDynamicConfig.bind(client);
@@ -500,10 +555,7 @@
       installStatsigRootSetter();
       const root = window.__STATSIG__ || globalThis.__STATSIG__;
       patchStatsigRoot(root);
-      statsigClients().forEach((client) => {
-        if (typeof client.getDynamicConfig !== "function") return;
-        patchStatsigClient(client);
-      });
+      statsigClients().forEach(patchStatsigClient);
     };
 
     if (window.__CODEX_PLUS_TEST_FORCE_CHINESE_LOCALE__) {

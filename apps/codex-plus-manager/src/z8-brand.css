@@ -1109,7 +1109,7 @@
 
 .z8-auth-modal {
   width: 100%;
-  max-width: 480px;
+  max-width: 400px;
   max-height: min(720px, calc(100dvh - 28px));
   overflow: auto;
   border-radius: 16px;

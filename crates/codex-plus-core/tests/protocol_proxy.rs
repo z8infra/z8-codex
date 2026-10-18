@@ -74,7 +74,7 @@ fn compaction_history_item_expands_to_user_message_in_chat_conversion() {
         "input": [
             { "type": "message", "role": "user",
               "content": [{ "type": "input_text", "text": "latest question" }] },
-            { "type": "compaction", "encrypted_content": "PRIOR_SUMMARY" }
+            { "type": "compaction", "encrypted_content": "codexplusplus:summary:v1:\"PRIOR_SUMMARY\"" }
         ]
     }))
     .unwrap();
@@ -95,6 +95,7 @@ fn compaction_history_item_expands_to_user_message_in_chat_conversion() {
 fn compaction_stream_emits_one_done_item_before_completed() {
     let mut converter = CompactionSseConverter::new("custom-model");
     converter.push_summary_text("Preserve this summary.");
+    converter.push_upstream_bytes(b"data: {\"type\":\"response.completed\"}\n\n");
     let events = compaction_sse_events(&converter.finish());
     let mut items = Vec::new();
     let mut completed = None;
@@ -115,7 +116,7 @@ fn compaction_stream_emits_one_done_item_before_completed() {
         "compact v2 must receive one output-item event"
     );
     assert_eq!(items[0]["type"], "compaction");
-    assert_eq!(items[0]["encrypted_content"], "Preserve this summary.");
+    assert_eq!(items[0]["encrypted_content"], "codexplusplus:summary:v1:\"Preserve this summary.\"");
     assert!(
         items[0]["id"]
             .as_str()
@@ -155,7 +156,7 @@ fn compaction_sse_events(payload: &[u8]) -> Vec<Value> {
 fn wrap_non_stream_response_produces_single_compaction_item() {
     let upstream = json!({
         "id": "resp_up",
-        "object": "response",
+        "object": "response", "status": "completed",
         "output": [
             { "type": "reasoning", "summary": [] },
             { "type": "message", "role": "assistant",
@@ -182,7 +183,7 @@ fn wrap_non_stream_response_produces_single_compaction_item() {
 fn wrap_non_stream_chat_response_produces_single_compaction_item() {
     let upstream = json!({
         "choices": [
-            { "message": { "role": "assistant", "content": "SUMMARYfromCHAT" } }
+            { "finish_reason": "stop", "message": { "role": "assistant", "content": "SUMMARYfromCHAT" } }
         ]
     })
     .to_string();
@@ -233,12 +234,13 @@ fn compaction_converter_accepts_data_only_responses_events() {
     converter.push_upstream_bytes(
         b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Summary\"}\n\n",
     );
+    converter.push_upstream_bytes(b"data: {\"type\":\"response.completed\"}\n\n");
     assert_eq!(converter.summary_text(), "Summary");
     assert!(
         compaction_sse_events(&converter.finish())
             .iter()
             .any(|event| event["type"] == "response.output_item.done"
-                && event["item"]["encrypted_content"] == "Summary")
+                && event["item"]["encrypted_content"] == "codexplusplus:summary:v1:\"Summary\"")
     );
 }
 
@@ -258,12 +260,12 @@ fn compaction_converter_accepts_complete_text_from_done_events() {
         .unwrap();
     assert_eq!(
         compaction["item"]["encrypted_content"],
-        "Summary from completed"
+        "codexplusplus:summary:v1:\"Summary from completed\""
     );
 }
 
 #[test]
-fn compaction_converter_accepts_native_compaction_item_without_deltas() {
+fn synthetic_converter_never_reinterprets_native_opaque_state() {
     let upstream = concat!(
         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"opaque-summary\"}}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
@@ -271,11 +273,8 @@ fn compaction_converter_accepts_native_compaction_item_without_deltas() {
     let mut converter = CompactionSseConverter::new("custom-model");
     converter.push_upstream_bytes(upstream.as_bytes());
     let events = compaction_sse_events(&converter.finish());
-    let compaction = events
-        .iter()
-        .find(|event| event["type"] == "response.output_item.done")
-        .unwrap();
-    assert_eq!(compaction["item"]["encrypted_content"], "opaque-summary");
+    assert!(events.iter().any(|event| event["type"] == "response.failed"));
+    assert!(!events.iter().any(|event| event["type"] == "response.output_item.done"));
 }
 
 #[test]
@@ -283,12 +282,13 @@ fn compaction_converter_accepts_complete_chat_message_without_delta() {
     let upstream = b"data: {\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Chat summary\"}}]}\n\n";
     let mut converter = CompactionSseConverter::new("custom-model").with_chat_upstream();
     converter.push_upstream_bytes(upstream);
+    converter.push_upstream_bytes(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
     let events = compaction_sse_events(&converter.finish());
     let compaction = events
         .iter()
         .find(|event| event["type"] == "response.output_item.done")
         .unwrap();
-    assert_eq!(compaction["item"]["encrypted_content"], "Chat summary");
+    assert_eq!(compaction["item"]["encrypted_content"], "codexplusplus:summary:v1:\"Chat summary\"");
 }
 
 #[test]
@@ -332,6 +332,7 @@ fn compaction_converter_strips_leading_think_block_from_chat_stream() {
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>step by step\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" reasoning...\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"</think>\\n真实摘要内容\"}}]}\n\ndata: [DONE]\n\n";
     let mut converter = CompactionSseConverter::new("deepseek").with_chat_upstream();
     converter.push_upstream_bytes(sse.as_bytes());
+    converter.push_upstream_bytes(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
     let payload = String::from_utf8(converter.finish()).unwrap();
     assert!(payload.contains("真实摘要内容"));
     assert!(!payload.contains("step by step"));
@@ -343,6 +344,7 @@ fn compaction_converter_strips_think_block_from_direct_text() {
     // 非流式路径直接 push 文本，think 剥离同样在 finish 生效。
     let mut converter = CompactionSseConverter::new("deepseek");
     converter.push_summary_text("<think>internal reasoning</think>\nSUMMARY_BODY");
+    converter.push_upstream_bytes(b"data: {\"type\":\"response.completed\"}\n\n");
     let payload = String::from_utf8(converter.finish()).unwrap();
     assert!(payload.contains("SUMMARY_BODY"));
     assert!(!payload.contains("internal reasoning"));
@@ -624,19 +626,8 @@ async fn responses_compact_request_keeps_compact_path_upstream() {
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buffer = [0; 4096];
-        let read = stream.read(&mut buffer).await.unwrap();
-        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\ncontent-length: 35\r\ncontent-type: application/json\r\n\r\n{\"id\":\"resp_1\",\"object\":\"response\"}",
-            )
-            .await
-            .unwrap();
-        request
-    });
+    let server = tokio::spawn(capture_request_with_response(listener, "application/json",
+        json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"opaque"}]}).to_string()));
     let settings = BackendSettings {
         active_relay_id: "compact".to_string(),
         relay_profiles: vec![RelayProfile {
@@ -659,7 +650,7 @@ async fn responses_compact_request_keeps_compact_path_upstream() {
     )
     .await
     .unwrap();
-    let request = server.await.unwrap();
+    let (request, _) = server.await.unwrap();
 
     assert_eq!(result.status_code, 200);
     assert!(request.starts_with("POST /v1/responses/compact HTTP/1.1"));
@@ -2997,16 +2988,16 @@ async fn aggregate_proxy_fails_over_to_next_member_in_same_request() {
         relay.api_key.clear();
     }
 
-    let result = open_responses_proxy_request_with_settings(
+    let mut result = open_responses_proxy_request_with_settings(
         r#"{"model":"gpt-5-mini","input":"hi","stream":false}"#,
         settings,
     )
     .await
     .unwrap();
-    let body = result.response.bytes().await.unwrap();
+    let body = result.read_body().await.unwrap();
 
     assert_eq!(result.status_code, 200);
-    assert_eq!(body.as_ref(), br#"{"id":"resp_1","object":"response"}"#);
+    assert_eq!(body.as_slice(), br#"{"id":"resp_1","object":"response"}"#);
     let first_request = first_server.await.unwrap();
     let second_request = second_server.await.unwrap();
     assert!(
@@ -3169,7 +3160,7 @@ async fn model_route_preserves_responses_compact_endpoint() {
         .await
         .unwrap();
     let target_addr = target.local_addr().unwrap();
-    let target_server = tokio::spawn(capture_json_request_once(target));
+    let target_server = tokio::spawn(capture_request_with_response(target, "application/json", json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"opaque"}]}).to_string()));
     let request = json!({
         "model": "gpt-5.6-luna",
         "input": [{ "role": "user", "content": "compact this conversation" }],
@@ -3628,13 +3619,13 @@ async fn image_generations_proxy_forwards_json_and_upstream_error() {
     });
     write_image_relay_settings(temp.path(), &format!("http://{addr}/v1"));
     let body = br#"{"model":"gpt-image-2","prompt":"draw a square"}"#;
-    let upstream = open_image_generations_proxy_request(body, Some("Image-Client/1.0"))
+    let mut upstream = open_image_generations_proxy_request(body, Some("Image-Client/1.0"))
         .await
         .unwrap();
     assert_eq!(upstream.status_code, 429);
     assert_eq!(upstream.content_type, "application/problem+json");
     assert_eq!(
-        upstream.response.bytes().await.unwrap().as_ref(),
+        upstream.read_body().await.unwrap().as_slice(),
         br#"{"error":{"message":"rate limited"}}"#
     );
     let request = server.await.unwrap();
@@ -4496,7 +4487,7 @@ async fn native_compaction_preserves_protocol_and_opaque_state() {
                 });
                 let settings =
                     model_route_settings("gpt-5.6-luna", "", format!("http://{address}/v1"));
-                let result = open_responses_proxy_request_with_settings_for_path_and_beta(
+                let mut result = open_responses_proxy_request_with_settings_for_path_and_beta(
                     &request.to_string(),
                     settings,
                     "/v1/responses",
@@ -4508,7 +4499,7 @@ async fn native_compaction_preserves_protocol_and_opaque_state() {
                     !result.compaction,
                     "native Responses must not enter the synthetic wrapper"
                 );
-                assert_eq!(result.response.text().await.unwrap(), expected_response);
+                assert_eq!(String::from_utf8(result.read_body().await.unwrap()).unwrap(), expected_response);
                 let (headers, sent) = server.await.unwrap();
                 assert!(headers.starts_with("POST /v1/responses HTTP/1.1"));
                 assert_eq!(
@@ -4546,7 +4537,7 @@ async fn chat_compaction_does_not_forward_responses_beta_features() {
     let server = tokio::spawn(capture_request_with_response(
         listener,
         "application/json",
-        json!({"choices":[{"message":{"role":"assistant","content":"Chat summary"}}]}).to_string(),
+        json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Chat summary"}}]}).to_string(),
     ));
     let settings = BackendSettings {
         active_relay_id: "chat".to_string(),
@@ -4563,7 +4554,7 @@ async fn chat_compaction_does_not_forward_responses_beta_features() {
         "model":"gpt-5.6-luna", "stream":false,
         "input":[{"type":"message","role":"user","content":"history"},{"type":"compaction_trigger"}]
     });
-    let result = open_responses_proxy_request_with_settings_for_path_and_beta(
+    let mut result = open_responses_proxy_request_with_settings_for_path_and_beta(
         &request.to_string(),
         settings,
         "/v1/responses",
@@ -4586,7 +4577,7 @@ async fn chat_compaction_does_not_forward_responses_beta_features() {
             .contains("CONTEXT CHECKPOINT COMPACTION")
     );
     assert!(!sent.to_string().contains("compaction_trigger"));
-    let body = result.response.bytes().await.unwrap();
+    let body = result.read_body().await.unwrap();
     let events = compaction_sse_events(
         &wrap_non_stream_response_as_compaction(&body, "gpt-5.6-luna").unwrap(),
     );
@@ -4594,5 +4585,99 @@ async fn chat_compaction_does_not_forward_responses_beta_features() {
         .iter()
         .find(|event| event["type"] == "response.output_item.done")
         .unwrap();
-    assert_eq!(done["item"]["encrypted_content"], "Chat summary");
+    assert_eq!(done["item"]["encrypted_content"], "codexplusplus:summary:v1:\"Chat summary\"");
+}
+
+
+#[test]
+fn chat_conversion_rejects_files_and_opaque_history_without_echoing_payload() {
+    for item in [json!({"type":"message","role":"user","content":[{"type":"input_file","file_data":"private-payload"}]}),
+        json!({"type":"agent_message","encrypted_content":"private-payload"}),
+        json!({"type":"compaction","encrypted_content":"private-payload"})] {
+        let error = responses_to_chat_completions(json!({"input":[item]})).unwrap_err().to_string();
+        assert!(!error.contains("private-payload"));
+    }
+}
+
+#[test]
+fn synthetic_compaction_requires_explicit_completion_without_truncated_events() {
+    for bytes in [
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".as_slice(),
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: {\"type\":\"response.completed\"}\n\ndata: {",
+        b"data: {\"type\":\"response.completed\"}\n\ndata: {\"error\":{\"code\":\"failed\"}}\n\n",
+    ] {
+        let mut converter = CompactionSseConverter::new("fixture");
+        converter.push_upstream_bytes(bytes);
+        let outcome = converter.finish_with_outcome();
+        assert!(!outcome.succeeded);
+        assert!(!compaction_sse_events(&outcome.payload).iter().any(|event| event["type"] == "response.output_item.done" || event["type"] == "response.completed"));
+    }
+}
+
+#[tokio::test]
+async fn legacy_native_compaction_rejects_missing_or_duplicate_checkpoints() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    for output in [json!([]), json!([{"type":"compaction","encrypted_content":"one"},{"type":"compaction","encrypted_content":"two"}])] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":output}))).expect(1).mount(&server).await;
+        let settings = model_route_settings("fixture", "", format!("{}/v1", server.uri()));
+        let result = open_responses_proxy_request_with_settings_for_path(&json!({"model":"fixture","input":"compact"}).to_string(), settings, "/v1/responses/compact").await.unwrap();
+        assert_eq!(result.status_code, 502);
+    }
+}
+
+#[tokio::test]
+async fn compaction_does_not_retry_auth_rate_limit_or_server_failures_as_summary() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    for status in [401,429,500] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(status).set_body_json(json!({"error":{"message":"fixture failure"}}))).expect(1).mount(&server).await;
+        let settings = model_route_settings("fixture", "", format!("{}/v1", server.uri()));
+        let result = open_responses_proxy_request_with_settings_for_path(&json!({"model":"fixture","input":[{"type":"compaction_trigger"}]}).to_string(), settings, "/v1/responses").await.unwrap();
+        assert_eq!(result.status_code, status);
+    }
+}
+
+
+#[test]
+fn namespace_projection_merges_children_and_uses_current_definition() {
+    let child = |name: &str, description: &str| json!({"type":"function","name":name,"description":description,"parameters":{"type":"object"}});
+    let request = json!({"model":"fixture","tools":[{"type":"namespace","name":"repo","tools":[child("search","current")]}],"input":[
+        {"type":"tool_search_output","call_id":"old","tools":[{"type":"namespace","name":"repo","tools":[child("search","old")]}]},
+        {"type":"tool_search_output","call_id":"new","tools":[{"type":"namespace","name":"repo","tools":[child("search","recent"),child("new_tool","new")]}]}]});
+    let sent = responses_to_chat_completions(request.clone()).unwrap();
+    let tools = sent["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(
+        tools
+            .iter()
+            .any(|v| v["function"]["name"] == "repo__new_tool"
+                || v["function"]["name"] == "mcp__repo__new_tool")
+    );
+    assert!(tools.iter().any(|v| {
+        v["function"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("current")
+    }));
+    let name = tools
+        .iter()
+        .find(|v| {
+            v["function"]["name"]
+                .as_str()
+                .unwrap()
+                .ends_with("new_tool")
+        })
+        .unwrap()["function"]["name"]
+        .as_str()
+        .unwrap();
+    let response=chat_completion_to_response_with_request(json!({"choices":[{"message":{"tool_calls":[{"id":"call_new","type":"function","function":{"name":name,"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),&request).unwrap();
+    assert_eq!(response["output"][0]["namespace"], "repo");
+    assert_eq!(response["output"][0]["name"], "new_tool");
+    let mut distinct = request.clone();
+    distinct["tools"].as_array_mut().unwrap().push(
+        json!({"type":"namespace","name":"another","tools":[child("search","other namespace")]}),
+    );
+    let projected = responses_to_chat_completions(distinct).unwrap();
+    assert_eq!(projected["tools"].as_array().unwrap().len(), 3);
 }
