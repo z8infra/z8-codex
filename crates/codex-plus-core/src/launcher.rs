@@ -1708,6 +1708,23 @@ async fn handle_models_proxy_connection(
     stream.shutdown().await?;
     Ok(())
 }
+
+// Bound only the wait for the next chunk. Long answers stay live as long as
+// the server sends data or SSE heartbeats. Never retry after partial output.
+const STREAM_IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+async fn next_proxy_chunk<T, E>(
+    stream: &mut (impl futures_util::Stream<Item = Result<T, E>> + Unpin),
+    idle: std::time::Duration,
+) -> Option<anyhow::Result<T>> {
+    match tokio::time::timeout(idle, stream.next()).await {
+        Ok(chunk) => {
+            chunk.map(|result| result.map_err(|_| anyhow::anyhow!("Upstream stream disconnected")))
+        }
+        Err(_) => Some(Err(anyhow::anyhow!("Upstream stream idle timeout"))),
+    }
+}
+
 async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
     request_body: &str,
@@ -1797,7 +1814,7 @@ async fn handle_protocol_proxy_connection(
                 converter = converter.with_chat_upstream();
             }
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
-            while let Some(chunk) = bytes_stream.next().await {
+            while let Some(chunk) = next_proxy_chunk(&mut bytes_stream, STREAM_IDLE_WAIT).await {
                 match chunk {
                     Ok(bytes) => converter.push_upstream_bytes(&bytes),
                     Err(error) => {
@@ -1821,30 +1838,30 @@ async fn handle_protocol_proxy_connection(
         if upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
             let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::default();
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
-            let mut read_failed = false;
-            while let Some(chunk) = bytes_stream.next().await {
+            while let Some(chunk) = next_proxy_chunk(&mut bytes_stream, STREAM_IDLE_WAIT).await {
                 match chunk {
                     Ok(bytes) => {
                         let converted = transformer.push_bytes(&bytes);
-                        if !converted.is_empty() { stream.write_all(&converted).await?; }
-                        if transformer.has_failed() { break; }
+                        if !converted.is_empty() {
+                            stream.write_all(&converted).await?;
+                        }
+                        if transformer.is_terminal() {
+                            break;
+                        }
                     }
-                    Err(_) => { read_failed = true; break; }
+                    Err(_) => break,
                 }
             }
-            let terminal_failed = transformer.has_failed();
-            let failure = transformer.finish();
-            if !terminal_failed && (read_failed || failure.is_some()) {
-                let failed = serde_json::json!({
-                    "type": "response.failed",
-                    "response": { "status": "failed", "error": {
-                        "type": "stream_error", "message": "Upstream stream ended before completion"
-                    }}
-                });
-                stream.write_all(format!("event: response.failed\ndata: {failed}\n\n").as_bytes()).await?;
+            if let Some(event) = transformer.interruption_event() {
+                stream.write_all(&event).await?;
             }
+            let failure = transformer.finish();
             log_helper_response(
-                if read_failed || failure.is_some() { "helper.protocol_proxy_stream_failed" } else { "helper.protocol_proxy_stream_ok" },
+                if failure.is_some() {
+                    "helper.protocol_proxy_stream_failed"
+                } else {
+                    "helper.protocol_proxy_stream_ok"
+                },
                 method,
                 path,
                 "200 OK",
@@ -1858,13 +1875,15 @@ async fn handle_protocol_proxy_connection(
             .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
             .unwrap_or_default();
         let mut bytes_stream = upstream.take_response()?.bytes_stream();
-        let mut stream_failed = false;
-        while let Some(chunk) = bytes_stream.next().await {
+        while let Some(chunk) = next_proxy_chunk(&mut bytes_stream, STREAM_IDLE_WAIT).await {
             match chunk {
                 Ok(bytes) => {
                     let converted = converter.push_bytes(&bytes);
                     if !converted.is_empty() {
                         stream.write_all(&converted).await?;
+                    }
+                    if converter.is_terminal() {
+                        break;
                     }
                 }
                 Err(error) => {
@@ -1875,19 +1894,20 @@ async fn handle_protocol_proxy_connection(
                     if !failed.is_empty() {
                         stream.write_all(&failed).await?;
                     }
-                    stream_failed = true;
                     break;
                 }
             }
         }
-        if !stream_failed {
-            let tail = converter.finish();
-            if !tail.is_empty() {
-                stream.write_all(&tail).await?;
-            }
+        let tail = converter.finish();
+        if !tail.is_empty() {
+            stream.write_all(&tail).await?;
         }
         log_helper_response(
-            "helper.protocol_proxy_stream_ok",
+            if converter.has_failed() {
+                "helper.protocol_proxy_stream_failed"
+            } else {
+                "helper.protocol_proxy_stream_ok"
+            },
             method,
             path,
             "200 OK",
@@ -2141,7 +2161,7 @@ async fn handle_chat_completions_proxy_connection(
     if upstream.is_stream && is_success {
         write_http_stream_headers(stream, &status, &content_type).await?;
         let mut bytes_stream = upstream.take_response()?.bytes_stream();
-        while let Some(chunk) = bytes_stream.next().await {
+        while let Some(chunk) = next_proxy_chunk(&mut bytes_stream, STREAM_IDLE_WAIT).await {
             stream.write_all(&chunk?).await?;
         }
         log_helper_response(
@@ -3527,6 +3547,22 @@ fn activate_packaged_app_blocking(app_user_model_id: &str, arguments: &str) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_idle_timeout_is_per_chunk_and_distinct_from_eof() {
+        use futures_util::stream;
+        let idle = std::time::Duration::from_millis(15);
+        let mut chunks = stream::iter([Ok::<_, ()>(1), Ok(2)]).chain(stream::pending());
+        for n in [1, 2] {
+            assert_eq!(
+                next_proxy_chunk(&mut chunks, idle).await.unwrap().unwrap(),
+                n
+            );
+        }
+        assert!(next_proxy_chunk(&mut chunks, idle).await.unwrap().is_err());
+        let mut end = stream::empty::<Result<u8, ()>>();
+        assert!(next_proxy_chunk(&mut end, idle).await.is_none());
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[test]

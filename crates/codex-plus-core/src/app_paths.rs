@@ -499,8 +499,8 @@ pub fn normalize_codex_app_path(path: &Path) -> Option<PathBuf> {
 
 /// Codex++ 管理控制台/安装根，绝不能当作 OpenAI Codex 桌面应用。
 fn is_codex_plus_plus_path(path: &Path) -> bool {
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
+    for ancestor in path.ancestors() {
+        let Some(name) = ancestor.file_name() else {
             continue;
         };
         let Some(name) = name.to_str() else {
@@ -512,7 +512,13 @@ fn is_codex_plus_plus_path(path: &Path) -> bool {
             || lower == "codex-plus-plus"
             || lower.contains("codex-plus-manager")
             || lower == "z8 codex"
-            || lower.starts_with("z8-codex")
+            || lower == "z8-codex"
+            // A workspace named z8-codex-* can contain an independent
+            // desktop installation. Still reject the actual portable root.
+            || (lower.starts_with("z8-codex")
+                && (ancestor == path
+                    || ancestor.join("z8-codex.exe").is_file()
+                    || ancestor.join("z8-codex-manager.exe").is_file()))
         {
             return true;
         }

@@ -104,7 +104,8 @@ fn response_contains_codex_target(response: &[u8], debug_port: u16) -> bool {
         return false;
     };
     targets.iter().any(|target| {
-        is_primary_codex_page_target(target)
+        is_injectable_page_target(target)
+            && is_primary_codex_page_target(target)
             && target
                 .url
                 .trim()
@@ -296,7 +297,10 @@ pub fn is_codex_page_target(target: &CdpTarget) -> bool {
 }
 
 pub fn is_primary_codex_page_target(target: &CdpTarget) -> bool {
-    is_codex_page_target(target)
+    // New desktop builds can use "ChatGPT" or a blank title while restoring a
+    // route. Match the same app document in startup checks and window selection.
+    (is_codex_page_target(target)
+        || (target.target_type == "page" && is_codex_app_page_target(target)))
         && !is_avatar_overlay_page_target(target)
         && !is_quick_chat_page_target(target)
 }
@@ -376,6 +380,45 @@ mod endpoint_tests {
             stream.write_all(response.as_bytes()).unwrap();
         });
         (port, handle)
+    }
+
+    #[test]
+    fn restored_desktop_routes_do_not_depend_on_window_title() {
+        for (title, url, expected) in [
+            ("ChatGPT", "app://-/index.html?hostId=local", true),
+            ("", "app://-/index.html#/thread/abc", true),
+            ("ChatGPT", "app://-/index.html?initialRoute=%2F", true),
+            (
+                "",
+                "app://-/index.html?initialRoute=%2Favatar-overlay",
+                false,
+            ),
+            (
+                "ChatGPT",
+                "app://-/index.html?initialRoute=%2Fchatgpt%2Fquick-chat-prewarm",
+                false,
+            ),
+            ("ChatGPT", "app://-/other.html", false),
+            ("", "app://other/index.html", false),
+        ] {
+            let body = serde_json::json!([{
+                "id": "desktop", "type": "page", "title": title, "url": url,
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9229/devtools/page/1"
+            }]);
+            let response = format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+            let targets: Vec<CdpTarget> = serde_json::from_value(body).unwrap();
+            assert_eq!(
+                response_contains_codex_target(response.as_bytes(), 9229),
+                expected,
+                "{url}"
+            );
+            assert_eq!(
+                pick_injectable_codex_page_target(&targets).is_ok(),
+                expected,
+                "{url}"
+            );
+            assert!(!response_contains_codex_target(response.as_bytes(), 9230));
+        }
     }
 
     #[test]

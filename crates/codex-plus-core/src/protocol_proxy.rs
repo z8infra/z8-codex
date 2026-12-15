@@ -1302,6 +1302,14 @@ impl Default for ChatSseToResponsesConverter {
 }
 
 impl ChatSseToResponsesConverter {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.state.completed || self.failed
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed
+    }
+
     pub fn with_request(original_request: &Value) -> Self {
         Self {
             state: ChatSseState::with_request(original_request),
@@ -1310,6 +1318,9 @@ impl ChatSseToResponsesConverter {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.is_terminal() {
+            return Vec::new();
+        }
         append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
         while let Some(block) = take_sse_block(&mut self.buffer) {
@@ -1317,7 +1328,7 @@ impl ChatSseToResponsesConverter {
                 continue;
             }
             self.handle_block(&block, &mut output);
-            if self.failed {
+            if self.is_terminal() {
                 break;
             }
         }
@@ -1325,20 +1336,33 @@ impl ChatSseToResponsesConverter {
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
-        if !self.utf8_remainder.is_empty() {
-            self.buffer
-                .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
-            self.utf8_remainder.clear();
+        if self.is_terminal() {
+            return Vec::new();
         }
-
+        // Some compatible servers end cleanly after finish_reason, without
+        // [DONE]. A partial event or plain EOF alone cannot confirm success.
+        if !self.utf8_remainder.is_empty()
+            || !self.buffer.trim().is_empty()
+            || self
+                .state
+                .finish_reason
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return self.fail(
+                "Upstream stream ended before completion".into(),
+                Some("stream_error".into()),
+            );
+        }
         let mut output = String::new();
-        if !self.failed {
-            self.state.finalize_into(&mut output);
-        }
+        self.state.finalize_into(&mut output);
         output.into_bytes()
     }
 
     pub fn fail(&mut self, message: String, error_type: Option<String>) -> Vec<u8> {
+        if self.is_terminal() {
+            return Vec::new();
+        }
         let mut output = String::new();
         self.state.failed_into(&mut output, message, error_type);
         self.failed = true;
@@ -1367,9 +1391,17 @@ impl ChatSseToResponsesConverter {
         }
 
         let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+            self.state.failed_into(
+                output,
+                "Invalid upstream stream event".into(),
+                Some("stream_error".into()),
+            );
+            self.failed = true;
             return;
         };
-        if event_name.as_deref() == Some("error") || chunk.get("error").is_some() {
+        if event_name.as_deref() == Some("error")
+            || chunk.get("error").is_some_and(|error| !error.is_null())
+        {
             let (message, error_type) = extract_chat_sse_error(&chunk);
             self.state.failed_into(output, message, error_type);
             self.failed = true;
@@ -6632,6 +6664,8 @@ pub(crate) struct ResponsesSseTransformer {
     completed: bool,
     failed: bool,
     failure: Option<String>,
+    failure_forwarded: bool,
+    observed_usage: Option<Value>,
 }
 
 /// SSE 事件最大字节数（4 MiB），超限则 fail closed。
@@ -6664,6 +6698,9 @@ impl ResponsesSseTransformer {
                 self.event_tail = [0; 4];
                 let processed = self.process_event(&event);
                 out.extend_from_slice(&processed);
+                if self.failed {
+                    break;
+                }
             }
         }
         out
@@ -6673,6 +6710,26 @@ impl ResponsesSseTransformer {
     /// 也能立即结束当前流，而不是等到 EOF。
     pub(crate) fn has_failed(&self) -> bool {
         self.failed
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.completed || self.has_failed()
+    }
+
+    /// A local read error or truncated frame needs one terminal event. Never
+    /// replay output or echo arbitrary upstream error data into this event.
+    pub(crate) fn interruption_event(&self) -> Option<Vec<u8>> {
+        if self.failure_forwarded || (self.completed && !self.failed) {
+            return None;
+        }
+        let mut response = json!({"status":"failed","error":{
+            "type":"stream_error","message":"Upstream stream ended before completion"
+        }});
+        if let Some(usage) = &self.observed_usage {
+            response["usage"] = usage.clone();
+        }
+        let event = json!({"type":"response.failed","response":response});
+        Some(format!("event: response.failed\ndata: {event}\n\n").into_bytes())
     }
 
     /// Flush after stream EOF. Returns failure reason if any.
@@ -6728,6 +6785,16 @@ impl ResponsesSseTransformer {
             .or(sse_event_name);
         let event_type = event_type_owned.as_deref().unwrap_or("");
 
+        if let Some(usage) = data_json
+            .pointer("/response/usage")
+            .or_else(|| data_json.get("usage"))
+        {
+            for key in ["input_tokens", "output_tokens", "total_tokens"] {
+                if let Some(tokens) = usage.get(key).and_then(Value::as_u64) {
+                    self.observed_usage.get_or_insert_with(|| json!({}))[key] = json!(tokens);
+                }
+            }
+        }
         match event_type {
             "response.completed" => self.completed = true,
             "response.failed" => {
@@ -6739,6 +6806,7 @@ impl ResponsesSseTransformer {
             "error" => self.fail("原生 Responses 上游返回 error 事件".to_string()),
             _ => {}
         }
+        self.failure_forwarded |= self.failed;
 
         if event_type != "response.output_item.done" {
             return event_bytes.to_vec();
@@ -7051,6 +7119,45 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
         let mut t = ResponsesSseTransformer::default();
         t.push_bytes(b"data:{\"type\":\"response.failed\",\"error\":{\"message\":\"x\"}}\n\n");
         assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn interrupted_stream_keeps_observed_counts_and_emits_one_failure() {
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":27,\"private\":\"ignored\"}}}\n\ndata: {");
+        let failure = String::from_utf8(t.interruption_event().unwrap()).unwrap();
+        assert!(failure.contains("\"input_tokens\":27"));
+        assert!(!failure.contains("private"));
+        assert!(t.finish().is_some());
+
+        let mut chat = ChatSseToResponsesConverter::default();
+        chat.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":27}}\n\n");
+        let failure = String::from_utf8(chat.finish()).unwrap();
+        assert!(failure.contains("event: response.failed"));
+        assert!(!failure.contains("response.completed"));
+        assert!(failure.contains("\"input_tokens\":27"));
+        assert!(chat.finish().is_empty());
+        assert!(chat.push_bytes(b"data: [DONE]\n\n").is_empty());
+    }
+
+    #[test]
+    fn terminal_events_are_not_followed_by_another_failure() {
+        for kind in [
+            "response.failed",
+            "response.incomplete",
+            "error",
+            "response.completed",
+        ] {
+            let mut t = ResponsesSseTransformer::default();
+            let event = format!("data: {{\"type\":\"{kind}\"}}\n\n");
+            assert_eq!(t.push_bytes(event.as_bytes()), event.as_bytes());
+            assert!(t.is_terminal());
+            assert!(t.interruption_event().is_none());
+        }
+        let mut chat = ChatSseToResponsesConverter::default();
+        chat.push_bytes(b"data: [DONE]\n\n");
+        assert!(chat.is_terminal());
+        assert!(chat.fail("late error".into(), None).is_empty());
     }
 
     #[test]
