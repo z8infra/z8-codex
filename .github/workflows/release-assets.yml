@@ -256,7 +256,7 @@ jobs:
             runner: macos-15-intel
             target: x86_64-apple-darwin
           - arch: arm64
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
     steps:
       - name: Checkout release tag
@@ -287,7 +287,8 @@ jobs:
 
       - name: Build macOS DMG
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.prepare-release.outputs.tag }}"
+          VERSION="${VERSION#v}"
           VERSION="${VERSION#V}"
           MACOS_BUILD_NUMBER="$GITHUB_RUN_NUMBER" BINARY_DIR="$PWD/target/${{ matrix.target }}/release" bash scripts/installer/macos/package-dmg.sh "$VERSION" "${{ matrix.arch }}"
 
