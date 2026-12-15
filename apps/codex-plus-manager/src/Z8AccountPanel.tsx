@@ -88,15 +88,9 @@ type UsageMetrics = {
 };
 
 type UsageSnapshot = {
-  mode: string;
-  isValid?: boolean | null;
-  isUnlimited: boolean;
-  accountStatus?: string | null;
-  planName?: string | null;
-  unit?: string | null;
-  remaining?: number | null;
   balance?: number | null;
-  quota?: { limit?: number | null; used?: number | null; remaining?: number | null; unit?: string | null } | null;
+  keyQuota?: { limit: number; remaining: number } | null;
+  unit?: string | null;
   usage?: { today?: UsageMetrics | null; total?: UsageMetrics | null; averageDurationMs?: number | null; rpm?: number | null; tpm?: number | null } | null;
   observedAtMs: number;
 };
@@ -195,6 +189,68 @@ function formatUsageAmount(value: number | null | undefined, unit?: string | nul
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   const amount = value.toFixed(2);
   return unit?.toUpperCase() === "USD" ? `$${amount}` : `${amount}${unit ? ` ${unit}` : ""}`;
+}
+
+function KeyQuotaMeter({ quota, visible }: { quota: UsageSnapshot["keyQuota"]; visible: boolean }) {
+  if (!quota) return null;
+  const { limit, remaining } = quota;
+  if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(remaining) || remaining < 0 || remaining > limit) return null;
+  const percent = (remaining / limit) * 100;
+  const percentText = percent > 0 && percent < 0.1 ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
+  return (
+    <div className="z8-key-quota">
+      <div className="z8-key-quota-row">
+        <span>当前 Key 配额</span>
+        {!visible ? <span>••••</span> : remaining === 0
+          ? <span className="z8-key-quota-empty">配额已用完</span>
+          : <span>剩余 {percentText}</span>}
+      </div>
+      {visible && (
+        <>
+          <progress aria-label="当前 Key 剩余配额" max={limit} value={remaining} />
+          <div className="z8-key-quota-row">
+            <span>剩余 <b>{formatUsageAmount(remaining, "USD")}</b></span>
+            <span>上限 {formatUsageAmount(limit, "USD")}</span>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function Z8Dashboard({ usage, visible, onToggle }: {
+  usage: UsageSnapshot;
+  visible: boolean;
+  onToggle: () => void;
+}) {
+  const { balance, usage: metrics, unit } = usage;
+  return (
+    <>
+      <div className="z8-usage-balance">
+        <div className="z8-usage-balance-label">
+          <span>账户余额</span>
+          <Button type="button" variant="ghost" size="icon" className="z8-usage-balance-toggle"
+            onClick={onToggle} aria-label={visible ? "隐藏余额和配额" : "显示余额和配额"}
+            aria-pressed={!visible} title={visible ? "隐藏余额和配额" : "显示余额和配额"}>
+            {visible ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
+          </Button>
+        </div>
+        <strong>{visible ? formatUsageAmount(balance, "USD") : "••••"}</strong>
+        {balance == null && <small>账户余额暂不可用，请稍后刷新。</small>}
+      </div>
+      <KeyQuotaMeter quota={usage.keyQuota} visible={visible} />
+      {metrics ? (
+        <>
+          <div className="z8-usage-metrics" aria-label="当前 API Key 用量统计">
+            <div><span>今日请求</span><strong>{formatUsageNumber(metrics.today?.requests)}</strong></div>
+            <div><span>今日 Token</span><strong>{formatUsageNumber(metrics.today?.totalTokens)}</strong></div>
+            <div><span>今日实际消耗</span><strong>{formatUsageAmount(metrics.today?.actualCost ?? metrics.today?.cost, unit)}</strong></div>
+          </div>
+          <p className="z8-usage-summary">累计 {formatUsageNumber(metrics.total?.requests)} 次请求 · {formatUsageNumber(metrics.total?.totalTokens)} Token · 实际消耗 {formatUsageAmount(metrics.total?.actualCost ?? metrics.total?.cost, unit)}</p>
+        </>
+      ) : <p className="field-hint">当前 API Key 的用量暂不可用。</p>}
+    </>
+  );
 }
 
 type LaunchState = "idle" | "starting" | "started" | "failed";
@@ -556,9 +612,9 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
         setUsage(result);
       }
     } finally {
-      if (usageInFlightKey.current === keyId) {
+      if (requestId === usageRequestId.current && usageInFlightKey.current === keyId) {
         usageInFlightKey.current = null;
-        if (requestId === usageRequestId.current) setUsageLoading(false);
+        setUsageLoading(false);
       }
     }
   };
@@ -570,12 +626,12 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
   }, []);
 
   useEffect(() => {
-    if (account.authenticated && selectedKey) void loadUsage(selectedKey);
-    else {
-      setUsage(null);
-      setUsageError("");
-    }
-  }, [account.authenticated, selectedKey]);
+    void loadUsage(selectedKey, account.authenticated);
+    return () => {
+      usageRequestId.current += 1;
+      usageInFlightKey.current = null;
+    };
+  }, [account.authenticated, account.email, selectedKey]);
 
   useEffect(() => {
     if (!imagegenStatus) return;
@@ -1052,18 +1108,10 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
                   </section>
                 </div>
                 <section className="z8-usage-section z8-account-column z8-account-right" aria-labelledby={`${fieldId}-usage-heading`}>
-                  <div className="z8-section-heading"><div><h3 id={`${fieldId}-usage-heading`}>余额与用量</h3><p>统计来自当前 API Key</p></div><span className="z8-usage-updated">{usage ? `更新于 ${new Date(usage.observedAtMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}` : "等待同步"}</span></div>
+                  <div className="z8-section-heading"><div><h3 id={`${fieldId}-usage-heading`}>余额与用量</h3><p>余额属于 Z8 账户，用量来自当前 API Key</p></div><span className="z8-usage-updated">{usage ? `更新于 ${new Date(usage.observedAtMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}` : "等待同步"}</span></div>
                   {usageLoading ? <p className="field-hint" role="status">正在读取账户用量…</p> : usageError ? <p className="field-hint" role="alert">{usageError}</p> : usage ? (
-                    <>
-                      <div className="z8-usage-balance"><div className="z8-usage-balance-label"><span>可用余额</span><Button type="button" variant="ghost" size="icon" className="z8-usage-balance-toggle" onClick={() => setShowUsageBalance((value) => !value)} aria-label={showUsageBalance ? "隐藏余额" : "显示余额"} aria-pressed={!showUsageBalance} title={showUsageBalance ? "隐藏余额" : "显示余额"}>{showUsageBalance ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}</Button></div><strong>{showUsageBalance ? (usage.isUnlimited ? "不限" : formatUsageAmount(usage.remaining ?? usage.balance ?? usage.quota?.remaining, usage.unit ?? usage.quota?.unit)) : "••••"}</strong><small>{usage.accountStatus || (usage.isValid === false ? "账户不可用" : "已同步")}</small></div>
-                      <div className="z8-usage-metrics" aria-label="账户用量统计">
-                        <div><span>今日请求</span><strong>{formatUsageNumber(usage.usage?.today?.requests)}</strong></div>
-                        <div><span>今日 Token</span><strong>{formatUsageNumber(usage.usage?.today?.totalTokens)}</strong></div>
-                        <div><span>今日实际消耗</span><strong>{formatUsageAmount(usage.usage?.today?.actualCost ?? usage.usage?.today?.cost, usage.unit)}</strong></div>
-                      </div>
-                      <p className="z8-usage-summary">累计 {formatUsageNumber(usage.usage?.total?.requests)} 次请求 · {formatUsageNumber(usage.usage?.total?.totalTokens)} Token · 实际消耗 {formatUsageAmount(usage.usage?.total?.actualCost ?? usage.usage?.total?.cost, usage.unit)}</p>
-                    </>
-                  ) : <p className="field-hint">暂无用量数据，请先选择可用的 API Key。</p>}
+                    <Z8Dashboard usage={usage} visible={showUsageBalance} onToggle={() => setShowUsageBalance((value) => !value)} />
+                  ) : <p className="field-hint">请选择可用的 API Key 以查看账户余额和用量。</p>}
                   {account.authenticated && notice ? <div className="z8-account-notice z8-usage-notice" role="status" aria-live="polite">{notice}</div> : null}
                 </section>
               </div>

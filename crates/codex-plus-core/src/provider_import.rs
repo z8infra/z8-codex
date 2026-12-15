@@ -203,6 +203,7 @@ fn relay_profile_from_request(
         model_windows: String::new(),
         model_auto_compact: String::new(),
         model_metadata: String::new(),
+        z8_model_capabilities: Default::default(),
         model_vlm: String::new(),
         vlm_api_key: String::new(),
         vlm_model: String::new(),

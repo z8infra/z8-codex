@@ -221,6 +221,10 @@ pub fn requires_bundled_metadata_catalog(slug: &str) -> bool {
 
 pub fn model_ui_metadata(slug: &str) -> Option<Value> {
     let metadata = compatibility_metadata_entry(slug)?;
+    ui_metadata_from_entry(slug, &metadata)
+}
+
+pub(crate) fn ui_metadata_from_entry(slug: &str, metadata: &Value) -> Option<Value> {
     let levels = metadata
         .get("supported_reasoning_levels")?
         .as_array()?
@@ -275,7 +279,7 @@ pub fn build_model_catalog_json(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false)
+    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false, None)
 }
 
 /// 使用指定模板（或内置 bundled 模板）构建 catalog。
@@ -285,7 +289,14 @@ pub fn build_model_catalog_json_with_template(
     fallback_window: Option<u64>,
     template: Option<&Value>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, template, None, false)
+    build_model_catalog_json_with_capabilities(
+        entries,
+        fallback_window,
+        template,
+        None,
+        false,
+        None,
+    )
 }
 
 /// 使用显式 provider capability 构建 catalog。
@@ -297,6 +308,7 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
     template: Option<&Value>,
     use_responses_lite_override: Option<bool>,
     deepseek_metadata: bool,
+    discovered: Option<&std::collections::BTreeMap<String, Value>>,
 ) -> String {
     let models: Vec<Value> = entries
         .iter()
@@ -311,6 +323,19 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                     .map(|template| (template, false))
                     .unwrap_or_else(|| model_template_entry(&entry.slug))
             };
+            if !has_model_metadata {
+                model["display_name"] = json!(entry.display_name);
+                model["description"] = json!(entry.display_name);
+            }
+            // Apply discovered defaults before explicit windows, compression
+            // settings and user metadata. Revalidate persisted settings too.
+            if let Some(hints) =
+                discovered.and_then(|map| map.get(&entry.slug.to_ascii_lowercase()))
+            {
+                for (key, value) in crate::model_catalog::z8_model_hints(hints) {
+                    model[key] = value;
+                }
+            }
             let metadata_window = model.get("context_window").and_then(Value::as_u64);
             let metadata_max_window = model.get("max_context_window").and_then(Value::as_u64);
             let context_window = entry
@@ -327,10 +352,6 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                 .map(|window| window)
                 .unwrap_or_else(|| metadata_max_window.unwrap_or(context_window));
             model["slug"] = json!(entry.slug);
-            if !has_model_metadata {
-                model["display_name"] = json!(entry.display_name);
-                model["description"] = json!(entry.display_name);
-            }
             model["context_window"] = json!(context_window);
             model["max_context_window"] = json!(max_context_window);
             // 通用自定义模型显示完整窗口；DeepSeek Responses 保留官方目录的 95%。
@@ -364,10 +385,28 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
             }
             model["availability_nux"] = Value::Null;
             model["upgrade"] = Value::Null;
+            ensure_required_catalog_fields(&mut model);
             model
         })
         .collect();
     serde_json::to_string_pretty(&json!({ "models": models })).unwrap_or_default()
+}
+
+// Runtime caches and Codex builds disagree on which fields are required.
+// Mirror the model's own template after resolving its identity (#2492, #3342).
+pub(crate) fn ensure_required_catalog_fields(model: &mut Value) {
+    if !model.is_object() {
+        return;
+    }
+    if !model["base_instructions"].is_string() {
+        model["base_instructions"] = model["model_messages"]["instructions_template"]
+            .as_str()
+            .unwrap_or_default()
+            .into();
+    }
+    if !model["supports_reasoning_summaries"].is_boolean() {
+        model["supports_reasoning_summaries"] = json!(false);
+    }
 }
 
 fn deepseek_model_template_entry(slug: &str) -> Option<(Value, bool)> {
@@ -386,10 +425,11 @@ fn model_template_entry(slug: &str) -> (Value, bool) {
     if let Some(template) = template {
         return (template, has_model_metadata);
     }
-    (
-        first_bundled_template_entry().unwrap_or_else(|| json!({})),
-        false,
-    )
+    // Never advertise an unrelated GPT-5 identity for a newly discovered
+    // GPT-6.x model. Keep the generic capabilities until an exact match exists.
+    let mut fallback = first_bundled_template_entry().unwrap_or_else(|| json!({}));
+    retarget_model_identity(&mut fallback, slug);
+    (fallback, false)
 }
 
 /// Resolve model fields from the official runtime cache before the bundled fallback.
@@ -431,14 +471,17 @@ fn runtime_models_cache_entry(slug: &str) -> Option<Value> {
 /// generated prompt identity aligned with the selected GPT-6 family instead of
 /// inheriting the GPT-5.5 fallback template's first line.
 fn retarget_model_identity(template: &mut Value, slug: &str) {
-    let identity = if slug.trim().to_ascii_lowercase().starts_with("gpt-6.1") {
-        "GPT-6.1"
-    } else if slug.trim().to_ascii_lowercase().starts_with("gpt-6") {
-        "GPT-6"
-    } else {
+    let lower = slug.trim().to_ascii_lowercase();
+    let version = lower.split('-').nth(1).unwrap_or_default();
+    if !lower.starts_with("gpt-")
+        || !(version == "6"
+            || version.strip_prefix("6.").is_some_and(|minor| {
+                !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit())
+            }))
+    {
         return;
-    };
-    let replacement = format!("based on {identity}");
+    }
+    let replacement = format!("based on GPT-{version}");
     for key in ["base_instructions"] {
         if let Some(value) = template.get(key).and_then(Value::as_str).map(str::to_owned) {
             template[key] = json!(value.replace("based on GPT-5", &replacement));
@@ -497,6 +540,47 @@ fn catalog_metadata_entry(catalog_json: &str, slug: &str) -> Option<Value> {
 mod tests {
     use super::find_catalog_entry;
     use serde_json::json;
+
+    #[test]
+    fn astra_63_fallback_supports_persistent_without_changing_other_models() {
+        let meta = super::compatibility_metadata_entry("gpt-6.3-astra").unwrap();
+        assert_eq!(meta["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(meta["max_context_window"], 872000);
+        for (slug, expected) in [("gpt-6.3-astra", true), ("gpt-6-astra", false)] {
+            let ui = super::model_ui_metadata(slug).unwrap();
+            assert_eq!(
+                ui["supportedReasoningEfforts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["reasoningEffort"] == "persistent"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn new_gpt6_versions_do_not_inherit_gpt5_identity_or_missing_fields() {
+        let mut model = json!({
+            "base_instructions": "Agent based on GPT-5.",
+            "model_messages": {"instructions_template": "Agent based on GPT-5."},
+        });
+        super::retarget_model_identity(&mut model, "gpt-6.3-astra");
+        assert_eq!(model["base_instructions"], "Agent based on GPT-6.3.");
+        assert_eq!(
+            model["model_messages"]["instructions_template"],
+            "Agent based on GPT-6.3."
+        );
+        model["base_instructions"] = serde_json::Value::Null;
+        super::ensure_required_catalog_fields(&mut model);
+        assert_eq!(model["base_instructions"], "Agent based on GPT-6.3.");
+        assert_eq!(model["supports_reasoning_summaries"], false);
+        model["supports_reasoning_summaries"] = json!(true);
+        model["base_instructions"] = json!("User instructions");
+        super::ensure_required_catalog_fields(&mut model);
+        assert_eq!(model["base_instructions"], "User instructions");
+        assert_eq!(model["supports_reasoning_summaries"], true);
+    }
 
     #[test]
     fn find_catalog_entry_prefers_exact_before_case_insensitive_fallback() {

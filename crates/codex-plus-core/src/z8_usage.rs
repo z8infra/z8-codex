@@ -20,6 +20,46 @@ const MAX_TEXT_BYTES: usize = 128;
 const MAX_API_KEY_BYTES: usize = 4096;
 const USAGE_USER_AGENT: &str = "Z8-Codex-Usage/1";
 
+/// The wallet and the selected Key's usage are independent. Do not expose
+/// quota, remaining or unlimited markers as candidates for the wallet amount.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsage {
+    pub balance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_quota: Option<KeyQuota>,
+    pub usage: Option<UsageSummary>,
+    pub unit: Option<String>,
+    pub observed_at_ms: u64,
+}
+
+/// USD spending cap on this Key only. Rate windows and subscription limits
+/// never contribute to this amount or to the account balance.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyQuota {
+    pub limit: f64,
+    pub remaining: f64,
+}
+
+fn key_quota(snapshot: &UsageSnapshot) -> Option<KeyQuota> {
+    let quota = snapshot.quota.as_ref()?;
+    let limit = quota.limit?;
+    if snapshot.mode != "quota_limited"
+        || limit <= 0.0
+        || quota
+            .unit
+            .as_deref()
+            .or(snapshot.unit.as_deref())
+            .is_some_and(|unit| !unit.eq_ignore_ascii_case("USD"))
+    {
+        return None;
+    }
+    let remaining = quota
+        .remaining
+        .or_else(|| quota.used.map(|used| (limit - used).max(0.0)))?;
+    (remaining <= limit).then_some(KeyQuota { limit, remaining })
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSnapshot {
@@ -74,13 +114,12 @@ pub struct UsageMetrics {
     pub actual_cost: Option<f64>,
 }
 
-/// Fetch usage for an already selected native API key.
-pub async fn fetch_with_api_key(mut api_key: String) -> Result<UsageSnapshot, &'static str> {
+/// Fetch wallet balance and Key usage with the same native credential.
+pub async fn fetch_with_api_key(mut api_key: String) -> Result<AccountUsage, &'static str> {
     if !api_key_is_valid(&api_key) {
         clear_sensitive_string(&mut api_key);
         return Err("usage_credential_invalid");
     }
-    let url = format!("{}/usage", Z8_BASE_URL.trim_end_matches('/'));
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(Policy::none())
@@ -92,18 +131,63 @@ pub async fn fetch_with_api_key(mut api_key: String) -> Result<UsageSnapshot, &'
             return Err("usage_client_unavailable");
         }
     };
-    // Keep the same explicit reporting window as Z8 Launch and the Sub2API
-    // usage contract. Some gateway deployments return only a summary when the
-    // `days` parameter is omitted, which leaves the detail card empty.
-    let response = client
-        .get(url)
-        .query(&[("days", "30")])
-        .bearer_auth(&api_key)
+    let result = fetch_account_usage(&client, Z8_BASE_URL, &api_key).await;
+    clear_sensitive_string(&mut api_key);
+    result
+}
+
+async fn fetch_account_usage(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+) -> Result<AccountUsage, &'static str> {
+    let base = base_url.trim_end_matches('/');
+    let (wallet, usage) = tokio::join!(
+        fetch_json(client.get(format!("{base}/balance")), api_key),
+        fetch_json(
+            client.get(format!("{base}/usage")).query(&[("days", "30")]),
+            api_key
+        ),
+    );
+    let balance = wallet.and_then(parse_wallet_balance);
+    let usage = usage.and_then(parse_usage_json);
+    if let (Err(_), Err(error)) = (&balance, &usage) {
+        return Err(*error);
+    }
+    let snapshot = usage.ok();
+    Ok(AccountUsage {
+        balance: balance.ok(),
+        key_quota: snapshot.as_ref().and_then(key_quota),
+        unit: snapshot.as_ref().and_then(|value| value.unit.clone()),
+        usage: snapshot.and_then(|value| value.usage),
+        observed_at_ms: current_timestamp_ms(),
+    })
+}
+
+fn parse_wallet_balance(value: Value) -> Result<f64, &'static str> {
+    if value["object"] != "sub2api.wallet_balance"
+        || value["schema_version"] != 1
+        || value["unit"] != "USD"
+        || value.get("error").is_some_and(|error| !error.is_null())
+    {
+        return Err("usage_invalid_response");
+    }
+    value["balance"]
+        .as_f64()
+        .filter(|amount| amount.is_finite())
+        .ok_or("usage_invalid_response")
+}
+
+async fn fetch_json(
+    request: reqwest::RequestBuilder,
+    api_key: &str,
+) -> Result<Value, &'static str> {
+    let response = request
+        .bearer_auth(api_key)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::USER_AGENT, USAGE_USER_AGENT)
         .send()
         .await;
-    clear_sensitive_string(&mut api_key);
     let response = response.map_err(|error| {
         if error.is_timeout() {
             "usage_timeout"
@@ -132,8 +216,7 @@ pub async fn fetch_with_api_key(mut api_key: String) -> Result<UsageSnapshot, &'
     }
     let parsed = serde_json::from_slice::<Value>(&bytes).map_err(|_| "usage_invalid_response");
     clear_bytes(&mut bytes);
-    let parsed = parsed?;
-    parse_usage_json(parsed)
+    parsed
 }
 
 fn parse_usage_json(value: Value) -> Result<UsageSnapshot, &'static str> {
@@ -532,6 +615,111 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(snapshot.balance, Some(1.5));
+    }
+
+    #[test]
+    fn key_quota_requires_an_explicit_total_cap_and_ignores_rate_windows() {
+        use serde_json::json;
+
+        for payload in [
+            json!({"mode":"unrestricted", "remaining":100, "quota":{"limit":100,"remaining":90}}),
+            json!({"mode":"quota_limited", "rateLimits":[{"limit":10,"remaining":9}]}),
+            json!({"mode":"quota_limited", "quota":{"limit":0, "remaining":0}}),
+            json!({"mode":"quota_limited", "remaining":20, "quota":{"limit":100}}),
+            json!({"mode":"quota_limited", "quota":{"limit":100, "remaining":101}}),
+            json!({"mode":"quota_limited", "quota":{"limit":100, "remaining":9, "unit":"tokens"}}),
+        ] {
+            assert!(key_quota(&parse_usage_json(payload).unwrap()).is_none());
+        }
+        for (used, expected) in [(8.10, 91.90), (100.0, 0.0), (101.0, 0.0)] {
+            let snapshot = parse_usage_json(json!({
+                "mode":"quota_limited", "remaining":999,
+                "quota":{"limit":100, "used":used, "unit":"USD"}
+            }))
+            .unwrap();
+            let quota = key_quota(&snapshot).unwrap();
+            assert_eq!(quota.limit, 100.0);
+            assert_eq!(quota.remaining, expected);
+        }
+    }
+
+    #[test]
+    fn wallet_balance_never_uses_available_or_quota() {
+        let mut wallet = serde_json::json!({
+            "object": "sub2api.wallet_balance", "schema_version": 1, "unit": "USD",
+            "balance": 57.20681334, "frozen_balance": 10, "available": 47.20681334,
+            "remaining": 91.90
+        });
+        assert_eq!(parse_wallet_balance(wallet.clone()), Ok(57.20681334));
+        wallet["balance"] = serde_json::json!(0);
+        assert_eq!(parse_wallet_balance(wallet.clone()), Ok(0.0));
+        wallet["balance"] = Value::Null;
+        assert!(parse_wallet_balance(wallet).is_err());
+        assert!(
+            parse_wallet_balance(serde_json::json!({"mode":"quota_limited","balance":91.90}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn wallet_and_key_usage_use_distinct_routes_and_fail_independently() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (balance_status, usage_status) in [(200, 200), (503, 200), (200, 503), (401, 401)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/balance"))
+                .and(header("authorization", "Bearer test-key"))
+                .respond_with(ResponseTemplate::new(balance_status).set_body_json(
+                    serde_json::json!({
+                        "object":"sub2api.wallet_balance","schema_version":1,"unit":"USD",
+                        "balance":58.81,"available":50,"private":"ignored"
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/usage"))
+                .and(query_param("days", "30"))
+                .and(header("authorization", "Bearer test-key"))
+                .respond_with(ResponseTemplate::new(usage_status).set_body_json(
+                    serde_json::json!({
+                        "mode":"quota_limited","remaining":999,"balance":100,
+                        "quota":{"limit":100,"remaining":91.90,"unit":"USD"},
+                        "usage":{"today":{"requests":2}}
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = fetch_account_usage(
+                &reqwest::Client::new(),
+                &format!("{}/v1", server.uri()),
+                "test-key",
+            )
+            .await;
+            if balance_status == 401 {
+                assert_eq!(result.unwrap_err(), "usage_invalid_key");
+                continue;
+            }
+            let snapshot = result.unwrap();
+            assert_eq!(snapshot.balance, (balance_status == 200).then_some(58.81));
+            assert_eq!(snapshot.usage.is_some(), usage_status == 200);
+            let payload = serde_json::to_value(&snapshot).unwrap();
+            if usage_status == 200 {
+                assert_eq!(
+                    payload["keyQuota"],
+                    serde_json::json!({"limit":100.0,"remaining":91.9})
+                );
+            } else {
+                assert!(payload.get("keyQuota").is_none());
+            }
+            assert!(payload.get("remaining").is_none());
+            assert!(payload.get("quota").is_none());
+            assert!(!payload.to_string().contains("test-key"));
+            assert!(!payload.to_string().contains("private"));
+        }
     }
 
     #[test]

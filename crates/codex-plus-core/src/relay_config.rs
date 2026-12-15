@@ -2459,8 +2459,11 @@ fn apply_model_catalog_to_config(
     }
     // Known bundled metadata entries need a catalog even without a user-supplied window.
     // 托管 Responses 传输走 model_routes 时需要 catalog，才能给路由目标暴露模型元数据；
-    // 纯平铺 model_list 且无窗口/元数据的仍保持"不生成"契约（无后缀不落盘，见既有测试）。
-    if !has_metadata_overrides
+    // Z8 的自动同步列表即使全部是新模型，也必须写入宿主读取的目录。
+    // 其他供应商仍保留无窗口、无元数据的平铺列表不生成目录的行为。
+    let z8_catalog = crate::model_catalog::is_managed_z8_profile(profile) && !entries.is_empty();
+    if !z8_catalog
+        && !has_metadata_overrides
         && !entries.iter().any(|entry| {
             entry.suffix_window.is_some()
                 || entry.auto_compact_percent.is_some()
@@ -2488,6 +2491,7 @@ fn apply_model_catalog_to_config(
         None,
         (!lite_supported).then_some(false),
         official_deepseek_responses,
+        z8_catalog.then_some(&profile.z8_model_capabilities),
     );
     let catalog_json = apply_model_metadata_overrides(&catalog_json, &model_metadata)?;
     crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
@@ -2537,7 +2541,9 @@ fn validate_model_auto_compact(model_auto_compact: &HashMap<String, String>) -> 
     Ok(())
 }
 
-fn parse_model_metadata_map(metadata_json: &str) -> anyhow::Result<serde_json::Map<String, Value>> {
+pub(crate) fn parse_model_metadata_map(
+    metadata_json: &str,
+) -> anyhow::Result<serde_json::Map<String, Value>> {
     if metadata_json.trim().is_empty() {
         return Ok(serde_json::Map::new());
     }
@@ -2651,6 +2657,7 @@ fn apply_model_metadata_overrides(
             }
             model_object.insert(key.clone(), value.clone());
         }
+        crate::model_suffix::ensure_required_catalog_fields(model);
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
 }
@@ -2824,7 +2831,7 @@ fn copy_standard_responses_catalog(
         .iter()
         .map(|entry| (entry.slug.as_str(), entry.suffix_window.or(fallback_window)))
         .collect::<std::collections::HashMap<_, _>>();
-    for model in models {
+    for model in models.iter_mut() {
         if !lite_supported
             && model.get("use_responses_lite").and_then(Value::as_bool) == Some(true)
         {
@@ -2850,11 +2857,15 @@ fn copy_standard_responses_catalog(
         return Ok(false);
     }
 
+    // Only fix the managed copy. Respect intentionally external pointers.
+    for model in models {
+        crate::model_suffix::ensure_required_catalog_fields(model);
+    }
     let target = home.join(target_relative);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(target, serde_json::to_string_pretty(&catalog)?)?;
+    crate::settings::atomic_write(&target, serde_json::to_string_pretty(&catalog)?.as_bytes())?;
     Ok(true)
 }
 

@@ -88,6 +88,9 @@ pub struct RelayProfile {
         skip_serializing_if = "String::is_empty"
     )]
     pub model_metadata: String,
+    /// Validated /models hints are replaceable. Never mix them into user overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub z8_model_capabilities: BTreeMap<String, Value>,
     #[serde(rename = "modelVlm", default, skip_serializing_if = "String::is_empty")]
     pub model_vlm: String,
     #[serde(
@@ -225,6 +228,7 @@ impl Default for RelayProfile {
             model_windows: String::new(),
             model_auto_compact: String::new(),
             model_metadata: String::new(),
+            z8_model_capabilities: Default::default(),
             model_vlm: String::new(),
             vlm_api_key: String::new(),
             vlm_model: String::new(),
@@ -567,6 +571,7 @@ impl BackendSettings {
                 model_windows: String::new(),
                 model_auto_compact: String::new(),
                 model_metadata: String::new(),
+                z8_model_capabilities: Default::default(),
                 model_vlm: String::new(),
                 vlm_api_key: String::new(),
                 vlm_model: String::new(),
@@ -622,6 +627,7 @@ impl BackendSettings {
             model_windows: String::new(),
             model_auto_compact: String::new(),
             model_metadata: String::new(),
+            z8_model_capabilities: Default::default(),
             model_vlm: String::new(),
             vlm_api_key: String::new(),
             vlm_model: String::new(),

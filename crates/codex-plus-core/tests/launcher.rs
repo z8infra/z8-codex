@@ -449,6 +449,18 @@ fn app_paths_saved_path_is_used_when_no_explicit_path_is_provided() {
 }
 
 #[test]
+fn app_paths_distinguish_a_prefixed_parent_from_a_portable_manager() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("z8-codex-开发目录");
+    let desktop = parent.join("OpenAI").join("app");
+    std::fs::create_dir_all(&desktop).unwrap();
+    std::fs::write(desktop.join("Codex.exe"), "").unwrap();
+    assert_eq!(normalize_codex_app_path(&desktop).as_ref(), Some(&desktop));
+    std::fs::write(parent.join("z8-codex-manager.exe"), "").unwrap();
+    assert_eq!(normalize_codex_app_path(&desktop), None);
+}
+
+#[test]
 fn app_paths_rejects_codex_plus_plus_install_dir_as_codex_app() {
     let temp = tempfile::tempdir().unwrap();
     let manager = temp.path().join("Programs").join("Codex++");
@@ -1848,6 +1860,7 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             model_windows: String::new(),
             model_auto_compact: String::new(),
             model_metadata: String::new(),
+            z8_model_capabilities: Default::default(),
             model_vlm: String::new(),
             vlm_api_key: String::new(),
             vlm_model: String::new(),

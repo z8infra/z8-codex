@@ -18,7 +18,49 @@ import {
   selectAccountKeyId,
   selectImagegenKeyId,
 } from "./account-flow";
-import { canSubmitRedeem, completeAuthenticatedAccount, isProviderCheckHealthy, Z8AgreementDocuments, Z8SubmitForm } from "./Z8AccountPanel";
+import { canSubmitRedeem, completeAuthenticatedAccount, isProviderCheckHealthy, Z8AgreementDocuments, Z8Dashboard, Z8SubmitForm } from "./Z8AccountPanel";
+
+test("wallet amount never falls back to the selected Key quota", () => {
+  const usage = {
+    balance: 58.81, remaining: 91.90, quota: { remaining: 91.90 }, isUnlimited: true,
+    unit: "tokens", observedAtMs: 1, usage: { today: { requests: 2, totalTokens: 7053 } },
+  };
+  const render = (balance: number | null, visible = true) => renderToStaticMarkup(
+    createElement(Z8Dashboard, { usage: { ...usage, balance }, visible, onToggle() {} }),
+  );
+  assert.match(render(58.81), /\$58\.81/);
+  assert.doesNotMatch(render(58.81), /91\.90|不限/);
+  assert.match(render(0), /\$0\.00/);
+  assert.match(render(null), /账户余额暂不可用/);
+  assert.match(render(null), /7,053/);
+  assert.doesNotMatch(render(null), /91\.90|不限|\$0\.00/);
+  assert.doesNotMatch(render(58.81, false), /58\.81/);
+  const walletOnly = renderToStaticMarkup(createElement(Z8Dashboard, {
+    usage: { balance: 57.20681334, observedAtMs: 2 }, visible: true, onToggle() {},
+  }));
+  assert.match(walletOnly, /\$57\.21/);
+  assert.match(walletOnly, /用量暂不可用/);
+});
+
+test("the Key spending cap is separate from the wallet and follows the eye toggle", () => {
+  const render = (limit: number, remaining: number, visible = true, balance: number | null = 58.81) =>
+    renderToStaticMarkup(createElement(Z8Dashboard, {
+      usage: { balance, keyQuota: { limit, remaining }, observedAtMs: 1 },
+      visible, onToggle() {},
+    }));
+  const html = render(100, 91.9);
+  assert.match(html, /账户余额[\s\S]*?\$58\.81[\s\S]*?当前 Key 配额/);
+  assert.match(html, /剩余 91\.9%/);
+  assert.match(html, /<progress[^>]*max="100" value="91\.9"/);
+  assert.match(html, /\$91\.90/);
+  assert.match(html, /上限 \$100\.00/);
+  assert.doesNotMatch(render(100, 91.9, false), /58\.81|91\.9|100\.00|<progress/);
+  assert.match(render(100, 0), /配额已用完/);
+  assert.match(render(100, 0), /\$58\.81/);
+  assert.doesNotMatch(render(0, 0), /当前 Key 配额|<progress/);
+  assert.doesNotMatch(render(100, 150), /当前 Key 配额|<progress/);
+  assert.match(render(100, 91.9, true, null), /账户余额暂不可用[\s\S]*?\$91\.90/);
+});
 
 test("provider health accepts both native success statuses", () => {
   assert.equal(isProviderCheckHealthy({ status: "ok" }), true);

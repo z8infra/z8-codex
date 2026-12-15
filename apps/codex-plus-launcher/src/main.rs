@@ -162,6 +162,17 @@ async fn launcher_main(
     tokio::spawn(async {
         let _ = notify_manager_when_update_available().await;
     });
+    // A real cold start or restart reaches this point after selecting the
+    // native Key. Activating an existing instance must not refresh its files.
+    if codex_plus_core::model_catalog::refresh_active_z8_models()
+        .await
+        .is_err()
+    {
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "launcher.z8_model_refresh_skipped",
+            json!({"reason": "catalog_unavailable"}),
+        );
+    }
     let hooks = LauncherHooks::default();
     let handle = launch_and_inject_with_hooks(options, &hooks).await?;
     handle.wait_for_codex_exit().await?;

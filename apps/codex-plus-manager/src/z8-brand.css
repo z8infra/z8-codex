@@ -921,6 +921,58 @@
   letter-spacing: 0;
 }
 
+.z8-key-quota {
+  display: grid;
+  gap: 7px;
+  padding: 2px 0;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.z8-key-quota-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.z8-key-quota-row:first-child > :first-child,
+.z8-key-quota-row b {
+  color: hsl(var(--foreground));
+  font-weight: 600;
+}
+
+.z8-key-quota-empty {
+  color: hsl(var(--destructive));
+  font-weight: 600;
+}
+
+.z8-key-quota progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  appearance: none;
+  border: 0;
+  border-radius: 4px;
+  background: hsl(var(--border) / 0.6);
+  color: hsl(85 65% 38%);
+}
+
+.z8-key-quota progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.z8-key-quota progress::-webkit-progress-value {
+  border-radius: inherit;
+  background: currentColor;
+}
+
+.z8-key-quota progress::-moz-progress-bar {
+  background: currentColor;
+}
+
 .z8-usage-metrics {
   border-radius: 6px;
 }

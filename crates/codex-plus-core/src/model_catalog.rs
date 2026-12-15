@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::settings::{RelayProfile, SettingsStore};
@@ -89,7 +89,37 @@ fn relay_profile_model_catalog_value(home: &Path, profile: &RelayProfile) -> Val
         profile.name.trim()
     };
     let model_count = models.len();
-    let model_metadata = model_ui_metadata_map(&models);
+    let mut model_metadata = model_ui_metadata_map(&models);
+    if is_managed_z8_profile(profile) {
+        let overrides = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)
+            .unwrap_or_default();
+        for model in &models {
+            let key = model.to_ascii_lowercase();
+            let mut hints = profile
+                .z8_model_capabilities
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let (Some(fields), Some(user)) = (
+                hints.as_object_mut(),
+                overrides.get(&key).and_then(Value::as_object),
+            ) {
+                fields.extend(user.clone());
+            }
+            if let Some(ui) = crate::model_suffix::ui_metadata_from_entry(model, &hints) {
+                model_metadata[model] = ui;
+            }
+            for (wire, ui) in [
+                ("display_name", "displayName"),
+                ("description", "description"),
+                ("default_reasoning_level", "defaultReasoningEffort"),
+            ] {
+                if let Some(value) = hints.get(wire).and_then(Value::as_str) {
+                    model_metadata[model][ui] = json!(value);
+                }
+            }
+        }
+    }
     json!({
         "status": if models.is_empty() { "not_configured" } else { "ok" },
         "path": home.join("config.toml").to_string_lossy(),
@@ -701,6 +731,299 @@ fn responses_api_status(status: &str, endpoint: &str, message: &str) -> Value {
     })
 }
 
+/// Automatic discovery is restricted to the built-in programming profile.
+/// A similarly named third-party provider must never supply an endpoint.
+pub(crate) fn is_managed_z8_profile(profile: &RelayProfile) -> bool {
+    use crate::settings::{RelayMode, RelayProtocol};
+    use crate::z8_provisioning::Z8_BASE_URL;
+
+    (profile.id == "z8-launch"
+        || profile
+            .id
+            .strip_prefix("z8-launch-")
+            .is_some_and(|suffix| suffix.parse::<u32>().is_ok()))
+        && profile.relay_mode == RelayMode::PureApi
+        && profile.protocol == RelayProtocol::Responses
+        && !profile.no_auth
+        && !profile.has_model_routes()
+        && crate::relay_config::relay_profile_base_url(profile).trim_end_matches('/') == Z8_BASE_URL
+        && (profile.upstream_base_url.is_empty()
+            || profile.upstream_base_url.trim_end_matches('/') == Z8_BASE_URL)
+}
+
+/// Applying a Key is independent of discovery. Offline launches keep the
+/// previously applied list (or the bundled defaults on first use).
+pub async fn refresh_active_z8_models() -> anyhow::Result<()> {
+    let store = SettingsStore::default();
+    let home = crate::codex_home::default_codex_home_dir();
+    refresh_z8_models_in_home(&store, &home, crate::z8_provisioning::Z8_BASE_URL).await
+}
+
+async fn refresh_z8_models_in_home(
+    store: &SettingsStore,
+    home: &Path,
+    base_url: &str,
+) -> anyhow::Result<()> {
+    let previous = store.load()?;
+    let active = previous.active_relay_profile();
+    if !previous.relay_profiles_enabled || !is_managed_z8_profile(&active) {
+        return Ok(());
+    }
+    let key = crate::relay_config::relay_profile_api_key(&active);
+    if key.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(4))
+        .user_agent("Z8-Codex-Models/1")
+        .build()?;
+    let mut response = client
+        .get(format!("{base_url}/models"))
+        .bearer_auth(&key)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await?
+        .error_for_status()?;
+    anyhow::ensure!(response.status().is_success(), "模型接口请求失败");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(bytes.len() + chunk.len() <= 1 << 20, "模型列表过大");
+        bytes.extend_from_slice(&chunk);
+    }
+    let (models, capabilities) = z8_programming_models(&serde_json::from_slice(&bytes)?);
+    anyhow::ensure!(!models.is_empty(), "未获取到可用的编程模型");
+    anyhow::ensure!(
+        !models.iter().any(|id| id.contains(&key))
+            && !serde_json::to_string(&capabilities)?.contains(&key),
+        "模型列表异常"
+    );
+    // Another window may have switched Key or edited this profile during I/O.
+    if store.load()? != previous {
+        return Ok(());
+    }
+    let mut next = previous.clone();
+    let profile = next
+        .relay_profiles
+        .iter_mut()
+        .find(|profile| profile.id == active.id)
+        .ok_or_else(|| anyhow::anyhow!("未找到当前供应商"))?;
+    profile.model_list = models.join("\n");
+    profile.z8_model_capabilities = capabilities;
+    // Normalization keeps the user's selected model and per-model settings.
+    crate::relay_config::normalize_relay_profile_for_storage(profile)?;
+    let catalog = home
+        .join("model-catalogs")
+        .join(format!("{}.json", profile.id));
+    if profile.model_list != active.model_list
+        || profile.z8_model_capabilities != active.z8_model_capabilities
+        || !catalog.is_file()
+    {
+        crate::relay_switch::switch_relay_profile_in_home(
+            store,
+            home,
+            next,
+            &previous.active_relay_id,
+        )?;
+    }
+    Ok(())
+}
+
+/// Only data fields are accepted. A provider cannot supply instructions, tool
+/// definitions, routing, file names or protocol settings through discovery.
+pub(crate) fn z8_model_hints(item: &Value) -> Map<String, Value> {
+    let mut hints = Map::new();
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    for field in ["display_name", "description"] {
+        if let Some(value) = item.get(field).and_then(text) {
+            hints.insert(field.into(), json!(value));
+        }
+    }
+    let window = |key: &str| {
+        item.get(key)?
+            .as_u64()
+            .filter(|n| (1..=i32::MAX as u64).contains(n))
+    };
+    let max = window("max_context_window");
+    if let Some(context) = window("context_window")
+        .or_else(|| window("context_length"))
+        .or(max)
+    {
+        hints.insert("context_window".into(), json!(context));
+        hints.insert(
+            "max_context_window".into(),
+            json!(max.unwrap_or(context).max(context)),
+        );
+    }
+    for key in [
+        "supports_reasoning_summaries",
+        "supports_parallel_tool_calls",
+        "support_verbosity",
+        "supports_image_detail_original",
+        "supports_search_tool",
+    ] {
+        if let Some(flag) = item.get(key).and_then(Value::as_bool) {
+            hints.insert(key.into(), json!(flag));
+        }
+    }
+    if let Some(values) = item
+        .get("input_modalities")
+        .or_else(|| item.pointer("/architecture/input_modalities"))
+        .and_then(Value::as_array)
+    {
+        let inputs: Vec<_> = ["text", "image", "audio"]
+            .into_iter()
+            .filter(|kind| values.iter().any(|value| value.as_str() == Some(*kind)))
+            .collect();
+        if inputs.contains(&"text") {
+            hints.insert("input_modalities".into(), json!(inputs));
+        }
+    }
+    if let Some(values) = item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+    {
+        let mut seen = HashSet::new();
+        let levels: Vec<_> = values
+            .iter()
+            .filter_map(|value| {
+                let effort = value.get("effort").unwrap_or(value).as_str()?;
+                if !matches!(
+                    effort,
+                    "none"
+                        | "minimal"
+                        | "low"
+                        | "medium"
+                        | "high"
+                        | "xhigh"
+                        | "max"
+                        | "ultra"
+                        | "persistent"
+                ) || !seen.insert(effort)
+                {
+                    return None;
+                }
+                let desc = value
+                    .get("description")
+                    .and_then(text)
+                    .unwrap_or_else(|| effort.into());
+                Some(json!({"effort":effort, "description":desc}))
+            })
+            .collect();
+        if let Some(first) = levels.first() {
+            let default = item
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .filter(|v| seen.contains(v))
+                .map(|s| json!(s))
+                .unwrap_or_else(|| first["effort"].clone());
+            hints.insert("default_reasoning_level".into(), default);
+            hints.insert("supported_reasoning_levels".into(), Value::Array(levels));
+        }
+    }
+    hints
+}
+
+fn z8_programming_models(payload: &Value) -> (Vec<String>, BTreeMap<String, Value>) {
+    if payload.get("success") == Some(&Value::Bool(false))
+        || numeric_business_code(payload.get("code")) == Some(true)
+        || payload.get("error").is_some_and(|error| !error.is_null())
+    {
+        return Default::default();
+    }
+    let Some(items) = payload.as_array().or_else(|| {
+        ["data", "models", "items"]
+            .iter()
+            .find_map(|field| payload.get(field)?.as_array())
+    }) else {
+        return Default::default();
+    };
+    let mut seen = HashSet::new();
+    let mut capabilities = BTreeMap::new();
+    let ids = items
+        .iter()
+        .filter_map(|item| {
+            let id = item
+                .as_str()
+                .or_else(|| {
+                    ["id", "model", "slug", "name"].iter().find_map(|field| {
+                        let id = model_id_from_field(field, item.get(field)?.as_str()?);
+                        (!id.is_empty()).then_some(id)
+                    })
+                })?
+                .trim();
+            if id.is_empty()
+                || id.len() > 256
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-:/+".contains(&byte))
+            {
+                return None;
+            }
+            // Adapt upstream #3325 to the Z8 Responses profile. Image generation
+            // has its own separate model picker and does not belong in this list.
+            let lower = id.to_ascii_lowercase();
+            if let Some(endpoints) = item
+                .get("supported_endpoints")
+                .and_then(Value::as_array)
+                .filter(|values| !values.is_empty())
+            {
+                if !endpoints.iter().filter_map(Value::as_str).any(|endpoint| {
+                    endpoint
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|path| path.eq_ignore_ascii_case("responses"))
+                }) {
+                    return None;
+                }
+            } else if [
+                "embedding",
+                "whisper",
+                "tts-",
+                "transcribe",
+                "rerank",
+                "gpt-image",
+                "dall-e",
+                "sora-",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+            {
+                return None;
+            }
+            let outputs = item
+                .pointer("/architecture/output_modalities")
+                .or_else(|| item.get("output_modalities"))
+                .and_then(Value::as_array);
+            if outputs.is_some_and(|values| {
+                !values.is_empty()
+                    && !values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|value| value.eq_ignore_ascii_case("text"))
+            }) {
+                return None;
+            }
+            if !seen.insert(lower.clone()) {
+                return None;
+            }
+            let hints = z8_model_hints(item);
+            if !hints.is_empty() {
+                capabilities.insert(lower, Value::Object(hints));
+            }
+            Some(id.to_string())
+        })
+        .take(256)
+        .collect();
+    (ids, capabilities)
+}
+
 pub async fn fetch_relay_profile_model_ids(
     profile: &RelayProfile,
 ) -> anyhow::Result<(Vec<String>, String)> {
@@ -995,6 +1318,191 @@ fn unquote_toml_string(value: &str) -> String {
 #[cfg(test)]
 mod model_fetch_tests {
     use super::*;
+
+    #[test]
+    fn z8_discovery_filters_non_responses_models_and_invalid_lists() {
+        let models = z8_programming_models(&json!({"data":[
+            {"id":"gpt-next","supported_endpoints":["/v1/responses"]},
+            {"id":"GPT-NEXT"}, {"id":"example/model:v2"}, {"name":"models/gpt-another"},
+            {"id":"bad\nsecond"}, {"id":"bad,third"}, {"id":"model[1M]"},
+            {"id":"speech","supported_endpoints":["/v1/audio/transcriptions"]},
+            {"id":"chat-only","supported_endpoints":["/v1/chat/completions"]},
+            {"id":"draw","architecture":{"output_modalities":["image"]}},
+            "gpt-image-1", "text-embedding-3-large", "whisper-1"
+        ]}));
+        assert_eq!(models.0, ["gpt-next", "example/model:v2", "gpt-another"]);
+        for invalid in [
+            json!({"data":[]}),
+            json!({"code":401,"data":["placeholder"]}),
+            json!({"success":false,"data":["placeholder"]}),
+            json!({"error":{},"models":["placeholder"]}),
+            json!({"id":"not-a-list"}),
+        ] {
+            assert!(z8_programming_models(&invalid).0.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn z8_discovery_updates_the_live_catalog_and_keeps_it_on_failure() {
+        use crate::settings::{BackendSettings, RelayMode, RelayProtocol};
+        use crate::z8_provisioning::{Z8_BASE_URL, Z8_DEFAULT_PROFILE_CONFIG};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = SettingsStore::new(home.join("settings.json"));
+        let mut profile = RelayProfile {
+            id: "z8-launch".into(),
+            name: "Z8 中转".into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            base_url: Z8_BASE_URL.into(),
+            upstream_base_url: Z8_BASE_URL.into(),
+            api_key: "test-programming".into(),
+            config_contents: Z8_DEFAULT_PROFILE_CONFIG.into(),
+            model_list: "gpt-6-astra\nold-model".into(),
+            model_windows: r#"{"gpt-next":"200K"}"#.into(),
+            model_metadata: r#"{"gpt-next":{"display_name":"My model"}}"#.into(),
+            ..Default::default()
+        };
+        crate::relay_config::normalize_relay_profile_for_storage(&mut profile).unwrap();
+        assert!(is_managed_z8_profile(&profile));
+        let mut other = profile.clone();
+        other.upstream_base_url = "https://other.example/v1".into();
+        assert!(!is_managed_z8_profile(&other));
+        other = profile.clone();
+        other.id = "custom".into();
+        assert!(!is_managed_z8_profile(&other));
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: profile.id.clone(),
+            relay_profiles: vec![profile],
+            ..Default::default()
+        };
+        store.save(&settings).unwrap();
+        let server = MockServer::start().await;
+        let url = format!("{}/v1", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer test-programming"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data":[{"id":"gpt-next","display_name":"Remote model","context_length":500000,
+                    "supported_reasoning_levels":["low","high","unknown"],
+                    "default_reasoning_level":"high","input_modalities":["text","image","invalid"],
+                    "supports_reasoning_summaries":true,"base_instructions":"forbidden",
+                    "use_responses_lite":true,"url":"forbidden"},
+                    {"id":"gpt-6-astra","context_window":300000,"max_context_window":800000}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        refresh_z8_models_in_home(&store, home, &url).await.unwrap();
+        let updated = store.load().unwrap();
+        let active = updated.active_relay_profile();
+        assert_eq!(active.model_list, "gpt-6-astra\ngpt-next");
+        assert_eq!(
+            active.model_windows,
+            settings.relay_profiles[0].model_windows
+        );
+        let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let doc = config.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(doc["model"].as_str(), Some("gpt-6-astra"));
+        let path = Path::new(doc["model_catalog_json"].as_str().unwrap());
+        let catalog = std::fs::read_to_string(path).unwrap();
+        let json: Value = serde_json::from_str(&catalog).unwrap();
+        let models = json["models"].as_array().unwrap();
+        let next = models
+            .iter()
+            .find(|model| model["slug"] == "gpt-next")
+            .unwrap();
+        assert_eq!(next["context_window"], 200000);
+        assert_eq!(next["max_context_window"], 200000);
+        assert_eq!(next["display_name"], "My model");
+        assert_eq!(next["default_reasoning_level"], "high");
+        let ui = relay_profile_model_catalog_value(home, &active);
+        assert_eq!(ui["modelMetadata"]["gpt-next"]["displayName"], "My model");
+        assert_eq!(
+            ui["modelMetadata"]["gpt-next"]["defaultReasoningEffort"],
+            "high"
+        );
+        assert_eq!(
+            next["supported_reasoning_levels"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(next["input_modalities"], json!(["text", "image"]));
+        assert_eq!(next["supports_reasoning_summaries"], true);
+        assert_eq!(next["use_responses_lite"], false);
+        assert!(!catalog.contains("forbidden"));
+        let astra = models
+            .iter()
+            .find(|model| model["slug"] == "gpt-6-astra")
+            .unwrap();
+        assert_eq!(astra["context_window"], 300000);
+        assert_eq!(astra["max_context_window"], 800000);
+        assert!(
+            models
+                .iter()
+                .all(|model| model["supports_reasoning_summaries"].is_boolean())
+        );
+        assert!(!catalog.contains("test-programming"));
+        server.verify().await;
+        server.reset().await;
+        assert!(refresh_z8_models_in_home(&store, home, &url).await.is_err());
+        assert!(store.load().unwrap() == updated);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), catalog);
+
+        // Same IDs, different capabilities. Missing hints revert to the
+        // template and must not modify explicit per-model settings.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data":[{"id":"gpt-next"},{"id":"gpt-6-astra","context_length":400000}]
+            })))
+            .mount(&server)
+            .await;
+        refresh_z8_models_in_home(&store, home, &url).await.unwrap();
+        let refreshed: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let models = refreshed["models"].as_array().unwrap();
+        let astra = models
+            .iter()
+            .find(|model| model["slug"] == "gpt-6-astra")
+            .unwrap();
+        assert_eq!(astra["context_window"], 400000);
+        let next = models
+            .iter()
+            .find(|model| model["slug"] == "gpt-next")
+            .unwrap();
+        assert_eq!(next["display_name"], "My model");
+        assert_eq!(next["context_window"], 200000);
+        assert!(
+            !store
+                .load()
+                .unwrap()
+                .active_relay_profile()
+                .z8_model_capabilities
+                .contains_key("gpt-next")
+        );
+        server.reset().await;
+
+        // A late answer must not undo a change made in another window.
+        let catalog = std::fs::read_to_string(path).unwrap();
+        let editor = store.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |_: &wiremock::Request| {
+                let mut edited = editor.load().unwrap();
+                edited.relay_profiles[0].name = "edited".into();
+                editor.save(&edited).unwrap();
+                ResponseTemplate::new(200).set_body_json(json!({"data":["late-model"]}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        refresh_z8_models_in_home(&store, home, &url).await.unwrap();
+        let after = store.load().unwrap().active_relay_profile();
+        assert_eq!(after.name, "edited");
+        assert_eq!(after.model_list, active.model_list);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), catalog);
+    }
 
     #[test]
     fn business_error_message_detects_zhipu_style_envelope() {

@@ -1203,6 +1203,7 @@ fn initialize_z8_supplier_profile(
     profile.name = "Z8 中转".to_string();
     profile.model = Z8_DEFAULT_MODEL.to_string();
     profile.model_list = Z8_DEFAULT_MODEL_LIST.to_string();
+    profile.z8_model_capabilities.clear();
     profile.base_url = Z8_BASE_URL.to_string();
     profile.upstream_base_url = Z8_BASE_URL.to_string();
     profile.protocol = RelayProtocol::Responses;
@@ -1378,8 +1379,28 @@ pub async fn z8_apply_key(key_id: String) -> CommandResult<Z8AccountPayload> {
     ) {
         return command_error("所选 API Key 当前不可用");
     }
+    let changed_key = selected_supplier_key_id(&keys).as_deref() != Some(key.id.as_str());
     if let Err(error) = apply_z8_supplier_profile(key) {
         return command_error(format!("写入 Z8 供应商配置失败：{error}"));
+    }
+    if changed_key {
+        if codex_plus_core::model_catalog::refresh_active_z8_models()
+            .await
+            .is_err()
+        {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.z8_model_refresh_skipped",
+                serde_json::json!({"reason": "catalog_unavailable"}),
+            );
+        }
+        if state()
+            .sessions
+            .snapshot()
+            .as_ref()
+            .is_none_or(|current| !same_session(current, &session))
+        {
+            return command_error("Z8 账户已切换，请刷新账户");
+        }
     }
     successful("Z8 Provider 已配置", account_payload(&keys, Some(&session)))
 }
@@ -1586,7 +1607,7 @@ pub fn z8_imagegen_reset() -> CommandResult<ImagegenStatus> {
 }
 
 #[tauri::command]
-pub async fn z8_usage(key_id: String) -> CommandResult<codex_plus_core::z8_usage::UsageSnapshot> {
+pub async fn z8_usage(key_id: String) -> CommandResult<codex_plus_core::z8_usage::AccountUsage> {
     let Some(session) = state().sessions.snapshot() else {
         return command_error("请先登录 Z8 账户");
     };
@@ -1973,22 +1994,25 @@ mod tests {
     }
 
     #[test]
-    fn usage_command_status_is_not_shadowed_by_account_status() {
-        let snapshot = codex_plus_core::z8_usage::UsageSnapshot {
-            account_status: Some("active".to_string()),
+    fn usage_command_keeps_key_quota_separate_from_wallet_balance() {
+        let snapshot = codex_plus_core::z8_usage::AccountUsage {
+            balance: Some(58.81),
+            key_quota: Some(codex_plus_core::z8_usage::KeyQuota {
+                remaining: 91.90,
+                limit: 100.0,
+            }),
             ..Default::default()
         };
         let response = successful("账户用量已刷新", snapshot);
         let json = serde_json::to_value(response).expect("command response should serialize");
 
-        // CommandResult flattens its payload for the renderer.  The usage
-        // service's status is therefore named accountStatus so it cannot
-        // overwrite the command envelope's success marker.
         assert_eq!(json.get("status").and_then(serde_json::Value::as_str), Some("ok"));
-        assert_eq!(
-            json.get("accountStatus").and_then(serde_json::Value::as_str),
-            Some("active")
-        );
+        assert_eq!(json["balance"], 58.81);
+        assert_eq!(json["keyQuota"]["remaining"], 91.90);
+        assert_eq!(json["keyQuota"]["limit"], 100.0);
+        for field in ["quota", "remaining", "isUnlimited", "accountStatus"] {
+            assert!(json.get(field).is_none());
+        }
         assert_eq!(
             json.get("message").and_then(serde_json::Value::as_str),
             Some("账户用量已刷新")
