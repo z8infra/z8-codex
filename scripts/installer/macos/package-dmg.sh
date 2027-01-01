@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.4.2}"
 ARCH="${2:-$(uname -m)}"
 if [ "$ARCH" = "x86_64" ]; then
   ARCH="x64"
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+VERSION="${1:-$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT/Cargo.toml")}"
 DIST="$ROOT/dist/macos"
 STAGE="$DIST/stage"
 BINARY_DIR="${BINARY_DIR:-$ROOT/target/release}"
@@ -70,6 +70,8 @@ verify_input_binaries
 rm -rf "$DIST"
 mkdir -p "$STAGE"
 cp "$ROOT/LICENSE" "$STAGE/LICENSE"
+chflags hidden "$STAGE/LICENSE"
+cp "$ROOT/assets/installer/macos/first-open.txt" "$STAGE/安装必读.txt"
 
 prepare_background() {
   mkdir -p "$(dirname "$BACKGROUND_PATH")"
@@ -82,7 +84,7 @@ prepare_background() {
   local preview_dir="$DIST/background-preview"
   local preview_path="$preview_dir/$(basename "$BACKGROUND_SOURCE").png"
   mkdir -p "$preview_dir"
-  qlmanage -t -s 1200 -o "$preview_dir" "$BACKGROUND_SOURCE" >/dev/null 2>&1
+  qlmanage -t -s 960 -o "$preview_dir" "$BACKGROUND_SOURCE" >/dev/null 2>&1
   if [ ! -f "$preview_path" ]; then
     echo "error: failed to render DMG background: $BACKGROUND_SOURCE" >&2
     return 1
@@ -341,20 +343,21 @@ with timeout of 30 seconds
     set current view of dmgWindow to icon view
     set toolbar visible of dmgWindow to false
     set statusbar visible of dmgWindow to false
-    set bounds of dmgWindow to {100, 100, 1300, 850}
+    set bounds of dmgWindow to {60, 55, 1020, 695}
 
     set viewOptions to icon view options of dmgWindow
     set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to 96
-    set text size of viewOptions to 14
+    set icon size of viewOptions to 80
+    set text size of viewOptions to 13
     set color of viewOptions to {65535, 65535, 65535}
     set backgroundFile to (POSIX file ((system attribute "MOUNT_POINT") & "/.background/background.png")) as alias
     set background picture of viewOptions to backgroundFile
 
     tell dmgDisk
-      set position of item "Applications" to {1000, 390}
-      set position of item "Z8 Codex.app" to {220, 390}
-      set position of item "Z8 Codex 管理工具.app" to {460, 390}
+      set position of item "Applications" to {636, 169}
+      set position of item "Z8 Codex.app" to {125, 169}
+      set position of item "Z8 Codex 管理工具.app" to {313, 169}
+      set position of item "安装必读.txt" to {846, 169}
     end tell
 
     close dmgWindow

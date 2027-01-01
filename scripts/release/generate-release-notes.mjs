@@ -219,9 +219,8 @@ for (const commit of commits) {
   }
 }
 
-const populatedGroups = sectionOrder.filter((name) => groups.get(name).length > 0);
+const populatedGroups = ["新增功能", "修复问题", "性能与体验"].filter((name) => groups.get(name).length > 0);
 const focus = populatedGroups
-  .filter((name) => name !== "其他变更")
   .map((name) => `${groups.get(name).length} 项${name}`)
   .join("、");
 const focusText = focus || "未检测到可向用户展示的功能或修复";
@@ -258,7 +257,7 @@ lines.push(
   "",
   "## 安装包",
   "",
-  "请根据电脑芯片选择对应版本。macOS 用户可在“关于本机”中查看芯片类型；DMG 适合普通安装，ZIP 适合手动解压或便携使用。",
+  "Mac 用户请点左上角苹果菜单 → 关于本机。看到 Apple M 系列芯片，选 Apple Silicon 那一行的 DMG。看到 Intel，选 Intel 那一行的 DMG。",
   "",
   "| 平台 / 芯片 | 推荐下载 | ZIP 压缩包 |",
   "| --- | --- | --- |",
@@ -266,10 +265,26 @@ lines.push(
   `| macOS Intel（x86_64） | ${assetLink(`Z8Codex-${version}-macos-x64.dmg`)} | ${assetLink(`Z8Codex-${version}-macos-x64.zip`)} |`,
   `| macOS Apple Silicon（M1/M2/M3/M4 等） | ${assetLink(`Z8Codex-${version}-macos-arm64.dmg`)} | ${assetLink(`Z8Codex-${version}-macos-arm64.zip`)} |`,
   "",
-  "### macOS 芯片选择",
+  "### Mac 第一次打开",
   "",
-  "- Intel 芯片：下载文件名中包含 `macos-x64` 的版本。",
-  "- Apple Silicon（M1/M2/M3/M4 等）：下载文件名中包含 `macos-arm64` 的版本。",
+  "1. 按下方「文件校验」核对下载的文件。双击打开 DMG，或解压 ZIP。",
+  "2. 把 **Z8 Codex** 和 **Z8 Codex 管理工具** 两个应用分别拖进「应用程序」（Applications）。",
+  "3. 点屏幕底部蓝白笑脸「访达」→「应用程序」，先双击 **Z8 Codex 管理工具**。能打开就可以直接设置。",
+  "",
+  "### 看到「未打开」和「Apple 无法验证」怎么办？",
+  "",
+  "本开源版未经 Apple 公证。只有确认来源、文件校验一致并信任此应用时，才继续。",
+  "",
+  "1. 点 **完成**，不要点「移到废纸篓」。",
+  "2. 点左上角苹果菜单 → **系统设置** → **隐私与安全性**，向下滚动到「安全性」。",
+  "3. 找到刚才被阻止的应用，核对名字，点 **仍要打开**，按提示验证身份，再点 **打开**。",
+  "4. 如果「Z8 Codex」也出现相同提示，请为它单独重复以上操作。",
+  "",
+  "找不到「仍要打开」？回到「应用程序」再双击一次对应应用，点「完成」后立即回到设置查看。macOS 12 请到「系统偏好设置 → 安全性与隐私 → 通用」。",
+  "",
+  "> 来源不明、校验不一致，或系统提示「已损坏」、含恶意软件或「会危害电脑」，请停止安装。[Apple 帮助](https://support.apple.com/zh-cn/102445)",
+  "",
+  "<!-- Z8_SHA256 -->",
   "",
   "## 完整变更（Full Changelog）",
   "",

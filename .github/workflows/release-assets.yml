@@ -96,6 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          node --test scripts/release/test-mac-release.mjs
           node scripts/release/generate-release-notes.mjs \
             --tag "$TAG" \
             --repo "$REPO" \
@@ -324,6 +325,7 @@ jobs:
           mkdir -p "$ZIP_ROOT"
           cp -R "dist/macos/stage/Z8 Codex.app" "$ZIP_ROOT/"
           cp -R "dist/macos/stage/Z8 Codex 管理工具.app" "$ZIP_ROOT/"
+          cp "dist/macos/stage/安装必读.txt" "$ZIP_ROOT/"
           ln -s /Applications "$ZIP_ROOT/Applications"
           ditto -c -k --sequesterRsrc --keepParent "$ZIP_ROOT" "dist/macos/Z8Codex-${VERSION}-macos-${{ matrix.arch }}.zip"
 
@@ -345,7 +347,13 @@ jobs:
       - windows-installer
       - macos-dmg
     steps:
-      - name: Generate latest.json
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify uploaded checksums and generate latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -353,42 +361,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release view "$TAG" --repo "$REPO" --json assets,body,tagName,url > release.json
-          node <<'NODE'
-          const fs = require("fs");
-          const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
-          const repo = process.env.REPO;
-          const tag = release.tagName || process.env.TAG;
-          const version = tag.replace(/^v/i, "");
-          const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
-          const assets = (release.assets || [])
-            .map((asset) => asset.name)
-            .filter((name) => name !== "latest.json")
-            .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
-          const requiredAssets = [
-            /-windows-x64-setup\.exe$/i,
-            /-windows-x64\.zip$/i,
-            /-macos-x64\.dmg$/i,
-            /-macos-x64\.zip$/i,
-            /-macos-arm64\.dmg$/i,
-            /-macos-arm64\.zip$/i
-          ];
-          for (const pattern of requiredAssets) {
-            if (!assets.some((asset) => pattern.test(asset.name))) {
-              throw new Error(`Release ${tag} is missing a required platform asset matching ${pattern}`);
-            }
-          }
-          const payload = {
-            version: `v${version}`,
-            // Draft releases expose an untagged URL; the public tag URL is
-            // stable and remains valid after the final draft-to-public edit.
-            url: `https://github.com/${repo}/releases/tag/${tag}`,
-            body: release.body || "",
-            assets
-          };
-          fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
-          NODE
-          cat latest.json
+          release_id="$(gh release view "$TAG" --repo "$REPO" --json databaseId --jq .databaseId)"
+          gh api "repos/$REPO/releases/$release_id" > release.json
+          node scripts/release/finalize-release.mjs
 
       - name: Upload latest.json
         env:
@@ -399,4 +374,4 @@ jobs:
         run: |
           set -euo pipefail
           gh release upload "$TAG" latest.json --clobber --repo "$REPO"
-          gh release edit "$TAG" --draft=false --latest --repo "$REPO"
+          gh release edit "$TAG" --draft=false --latest --notes-file release-notes.md --repo "$REPO"

@@ -214,7 +214,7 @@ fn github_release_workflow_builds_separate_macos_x64_and_arm64_dmgs() {
 
     assert!(workflow.contains("macos-15-intel"));
     assert!(workflow.contains("x86_64-apple-darwin"));
-    assert!(workflow.contains("macos-14"));
+    assert!(workflow.lines().any(|line| line.trim() == "runner: macos-15"));
     assert!(workflow.contains("aarch64-apple-darwin"));
     assert!(workflow.contains("package-dmg.sh \"$VERSION\" \"${{ matrix.arch }}\""));
     assert!(workflow.contains("target/${{ matrix.target }}/release"));
@@ -252,12 +252,22 @@ fn github_release_workflow_publishes_tagged_clean_packages_and_license() {
     assert!(workflow.contains("Copy-Item LICENSE dist/windows/app/"));
     assert!(workflow.contains("dist/macos/*.dmg"));
     assert!(workflow.contains("dist/macos/*.zip"));
-    assert!(workflow.contains("/-windows-x64-setup\\.exe$/i"));
-    assert!(workflow.contains("/-windows-x64\\.zip$/i"));
-    assert!(workflow.contains("/-macos-x64\\.dmg$/i"));
-    assert!(workflow.contains("/-macos-x64\\.zip$/i"));
-    assert!(workflow.contains("/-macos-arm64\\.dmg$/i"));
-    assert!(workflow.contains("/-macos-arm64\\.zip$/i"));
+    assert!(workflow.contains("node scripts/release/finalize-release.mjs"));
+    let finalizer = std::fs::read_to_string(
+        manifest_dir.join("../../../scripts/release/finalize-release.mjs"),
+    )
+    .expect("read release asset validation");
+    for suffix in [
+        "windows-x64-setup.exe",
+        "windows-x64.zip",
+        "macos-x64.dmg",
+        "macos-x64.zip",
+        "macos-arm64.dmg",
+        "macos-arm64.zip",
+    ] {
+        assert!(finalizer.contains(suffix), "missing asset check for {suffix}");
+    }
+    assert!(finalizer.contains("file.digest"));
 
     let nsi = manifest_dir
         .parent()

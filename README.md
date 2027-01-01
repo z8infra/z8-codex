@@ -7,6 +7,7 @@ Z8 Codex 是面向 Codex 官方桌面端的账户、供应商与启动管理工�
 </p>
 
 <p align="center">
+  <a href="#安装-z8-codex">下载与安装</a> ·
   <a href="https://z8.hk/">Z8 官网</a> ·
   <a href="https://github.com/BigPizzaV3/CodexPlusPlus">上游项目</a> ·
   <a href="LICENSE">AGPL-3.0-only</a>
@@ -60,12 +61,29 @@ Z8 Codex 需要本机已经安装官方 Codex 桌面端才能启动会话。首�
 
 ### 安装 Z8 Codex
 
-内部测试包按系统和处理器架构提供：
+[打开 GitHub 官方发布页，下载最新版本](https://github.com/z8infra/z8-codex/releases/latest)
 
-- Windows x64：`Z8Codex-*-windows-x64-setup.exe`
-- Windows ARM64：`Z8Codex-*-windows-arm64-setup.exe`
-- macOS Intel：`Z8Codex-*-macos-x64.dmg`
-- macOS Apple Silicon：`Z8Codex-*-macos-arm64.dmg`
+- **Windows x64** 选文件名以 `windows-x64-setup.exe` 结尾的安装包。
+- **Mac** 点屏幕左上角苹果菜单 → **关于本机**。看到 Apple M 系列芯片，选 `macos-arm64.dmg`。看到 Intel 处理器，选 `macos-x64.dmg`。
+
+#### Mac 第一次打开
+
+1. **先核对文件。** 在发布页「文件校验」找到与下载文件同名的那一行，按页面说明核对 SHA-256。[查看逐步说明](assets/installer/macos/first-open.txt)
+2. **两个应用都要拖。** 双击下载的 DMG，把「Z8 Codex」和「Z8 Codex 管理工具」分别拖进「应用程序」（Applications）。如果下载了 ZIP，先解压再拖。
+3. **先开管理工具。** 点屏幕底部蓝白笑脸「访达」→「应用程序」，双击 **Z8 Codex 管理工具**。打开成功就可以继续设置。
+
+#### 看到「未打开」和「Apple 无法验证」怎么办？
+
+本开源版未经 Apple 公证。只有当你确认来源可信、文件校验一致并信任此应用时，才按以下步骤操作。
+
+1. 点 **完成**，不要点「移到废纸篓」。
+2. 点屏幕左上角苹果菜单 → **系统设置** → **隐私与安全性**。向下滚动到「安全性」。
+3. 找到刚才被阻止的应用，核对名称，点 **仍要打开**。按提示验证身份，再点 **打开**。
+4. 如果「Z8 Codex」也出现同样提示，请为它单独重复以上步骤。无需关闭系统安全保护。
+
+> 如果来源不明、校验不一致，或系统提示「已损坏」、含恶意软件或「会危害电脑」，请停止安装。[查看 Apple 对不同提示的说明](https://support.apple.com/zh-cn/102445)
+
+#### 开始使用
 
 安装后打开“Z8 Codex 管理工具”，按以下顺序完成设置：
 
@@ -117,11 +135,11 @@ macOS 安装包需要在 macOS 原生环境中构建，并使用 Xcode Command L
 npm ci --prefix apps/codex-plus-manager
 npm run vite:build --prefix apps/codex-plus-manager
 cargo build --release --locked --target x86_64-apple-darwin
-MACOS_BUILD_NUMBER=local BINARY_DIR="$PWD/target/x86_64-apple-darwin/release" \
-  bash scripts/installer/macos/package-dmg.sh 1.3.8 x64
+BINARY_DIR="$PWD/target/x86_64-apple-darwin/release" \
+  bash scripts/installer/macos/package-dmg.sh "" x64
 ```
 
-Apple Silicon 使用 `aarch64-apple-darwin` 和 `arm64` 参数。内部测试包使用临时签名，不代表 Developer ID 签名或公证发布包。
+Apple Silicon 使用 `aarch64-apple-darwin` 和 `arm64` 参数。脚本默认读取 Cargo.toml 的版本号，使用本地临时签名，未经 Apple 公证。
 
 ## 常见问题
 
@@ -133,9 +151,9 @@ Apple Silicon 使用 `aarch64-apple-darwin` 和 `arm64` 参数。内部测试包
 
 在供应商详情中运行健康检查和模型测试，确认协议、Base URL、API Key 与测试模型匹配。Responses API 与 Chat Completions 的配置不能混用。
 
-### macOS 提示无法打开
+### 找不到「仍要打开」？
 
-首次运行未签名的内部测试包时，可能需要在“系统设置 → 隐私与安全性”中允许打开。正式分发前应使用 Developer ID 签名并完成 Apple 公证。
+回到「应用程序」，再双击一次被阻止的应用，点「完成」后马上回到「隐私与安全性」查看。macOS 12 请打开「系统偏好设置 → 安全性与隐私 → 通用」。受公司或学校管理的 Mac 请联系管理员。
 
 ## 相关文件
 

@@ -7,6 +7,7 @@ Z8 Codex is an account, provider, and launch manager for the official Codex desk
 </p>
 
 <p align="center">
+  <a href="#install-z8-codex">Download and install</a> ·
   <a href="https://z8.hk/">Z8 website</a> ·
   <a href="https://github.com/BigPizzaV3/CodexPlusPlus">Upstream project</a> ·
   <a href="LICENSE">AGPL-3.0-only</a>
@@ -60,12 +61,29 @@ Z8 Codex requires the official Codex desktop app to be installed locally before 
 
 ### Install Z8 Codex
 
-Internal test packages are provided for each supported platform and architecture:
+[Download the latest release from the project on GitHub](https://github.com/z8infra/z8-codex/releases/latest)
 
-- Windows x64: `Z8Codex-*-windows-x64-setup.exe`
-- Windows ARM64: `Z8Codex-*-windows-arm64-setup.exe`
-- macOS Intel: `Z8Codex-*-macos-x64.dmg`
-- macOS Apple Silicon: `Z8Codex-*-macos-arm64.dmg`
+- **Windows x64** — Choose the file ending in `windows-x64-setup.exe`.
+- **Mac** — Open the Apple menu → **About This Mac**. Choose `macos-arm64.dmg` for an Apple M-series chip or `macos-x64.dmg` for an Intel processor.
+
+#### First launch on Mac
+
+1. Verify your download against the matching filename under **文件校验** on the release page. Open Terminal, type `shasum -a 256` followed by a space, drag the downloaded DMG or ZIP into Terminal and press Return. Compare all 64 characters.
+2. Open the DMG or extract the ZIP. Drag **both** Z8 Codex and Z8 Codex 管理工具 into **Applications**.
+3. Open **Finder → Applications** and double-click **Z8 Codex 管理工具** (Manager). If it opens, continue to setup.
+
+#### If Apple cannot verify the app
+
+This open-source build has not been notarized by Apple. Continue only if you trust the source and app and the checksum matches.
+
+1. Click **Done** to keep the app. Avoid “Move to Trash”.
+2. Go to the Apple menu → **System Settings → Privacy & Security** and scroll down to Security.
+3. Check the blocked app's name, click **Open Anyway**, authenticate if prompted and click **Open**.
+4. If Z8 Codex shows the same warning, repeat for that app separately. Keep system protections enabled.
+
+> Stop if the source is uncertain, the checksum differs or macOS reports damage, malware or harm to your computer. [Read Apple's explanation of the alerts](https://support.apple.com/en-us/102445).
+
+#### Get started
 
 After installation, open “Z8 Codex Manager” and:
 
@@ -117,11 +135,11 @@ Build macOS packages on a native macOS environment with Xcode Command Line Tools
 npm ci --prefix apps/codex-plus-manager
 npm run vite:build --prefix apps/codex-plus-manager
 cargo build --release --locked --target x86_64-apple-darwin
-MACOS_BUILD_NUMBER=local BINARY_DIR="$PWD/target/x86_64-apple-darwin/release" \
-  bash scripts/installer/macos/package-dmg.sh 1.3.8 x64
+BINARY_DIR="$PWD/target/x86_64-apple-darwin/release" \
+  bash scripts/installer/macos/package-dmg.sh "" x64
 ```
 
-For Apple Silicon, use `aarch64-apple-darwin` and the `arm64` argument. Internal packages use temporary signing and are not Developer ID signed or notarized release packages.
+For Apple Silicon, use `aarch64-apple-darwin` and the `arm64` argument. The script reads the default version from Cargo.toml and uses ad hoc signing without Apple notarization.
 
 ## FAQ
 
@@ -133,9 +151,9 @@ Confirm the Codex desktop app path in “Installation & Maintenance”, close an
 
 Run a health check and model test on the provider detail page. Confirm that the protocol, Base URL, API key, and test model match. Responses API and Chat Completions settings must not be mixed.
 
-### macOS says the app cannot be opened
+### Can't find Open Anyway?
 
-Unsigned internal packages may require approval in System Settings -> Privacy & Security. Formal distribution should use Developer ID signing and Apple notarization.
+Try opening the blocked app again from Applications, click Done and return to Privacy & Security right away. On macOS 12, look under System Preferences → Security & Privacy → General. For a managed Mac, contact your administrator.
 
 ## Related Files
 
