@@ -102,6 +102,8 @@ fn progress_payload(progress: MirrorProgress) -> HostInstallProgressPayload {
 #[serde(rename_all = "camelCase")]
 pub struct HostStatusPayload {
     pub installed: bool,
+    pub replacement_path: Option<String>,
+    pub invalid_path: bool,
     pub resumable: bool,
     pub supported: bool,
     pub platform: &'static str,
@@ -168,17 +170,19 @@ fn status_for_environment(
         .is_some_and(codex_desktop_mirror::has_resumable_download);
     let reason = environment_reason(environment.reason);
     let message = if installed {
-        "已检测到官方 Codex 桌面应用。"
+        "已检测到包含 Codex 的桌面应用。"
     } else if supported {
-        "未检测到官方 Codex 桌面应用；已匹配本机系统和芯片，安装时将检查对应镜像资源。"
+        "未检测到新版 ChatGPT 或旧版 Codex 桌面应用。已匹配本机系统和芯片，安装时将检查对应镜像资源。"
     } else {
-        "未检测到官方 Codex 桌面应用；当前设备未通过镜像安装环境检查。"
+        "未检测到新版 ChatGPT 或旧版 Codex 桌面应用。当前设备未通过镜像安装环境检查。"
     };
     CommandResult {
         status: "ok".to_string(),
         message: message.to_string(),
         payload: HostStatusPayload {
             installed,
+            replacement_path: None,
+            invalid_path: false,
             resumable,
             supported,
             platform,
@@ -201,16 +205,66 @@ fn installed_host_path(app_path: Option<&str>) -> Option<std::path::PathBuf> {
     app_paths::resolve_codex_app_dir_with_saved(explicit, saved.as_deref())
 }
 
+// A missing preference may be repaired. A bad explicit override must not
+// silently launch a different application. Return a proposal for either case.
+fn check_host_location(
+    explicit: Option<&str>,
+    saved: Option<&str>,
+    resolve: impl FnOnce(Option<&str>) -> Option<std::path::PathBuf>,
+) -> (Option<std::path::PathBuf>, bool) {
+    let requested = explicit.map(str::trim).filter(|s| !s.is_empty());
+    let saved = saved.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(path) = requested {
+        return match app_paths::normalize_codex_app_path(std::path::Path::new(path)) {
+            Some(valid) => (Some(valid), false),
+            None => (resolve(saved), true),
+        };
+    }
+    let detected = resolve(saved);
+    let changed = app_paths::saved_host_changed(saved, detected.as_deref());
+    (detected, changed)
+}
+
 #[tauri::command]
 pub fn z8_host_status(app_path: Option<String>) -> CommandResult<HostStatusPayload> {
-    let path = installed_host_path(app_path.as_deref());
-    let installed = path.is_some();
-    let version = path.as_deref().and_then(app_paths::codex_app_version);
-    status_for_environment(
-        installed,
-        version,
+    let saved = SettingsStore::default()
+        .load()
+        .ok()
+        .map(|settings| settings.codex_app_path);
+    let (path, changed) = check_host_location(app_path.as_deref(), saved.as_deref(), |preferred| {
+        app_paths::resolve_codex_app_dir_with_saved(None, preferred)
+    });
+    let mut result = status_for_environment(
+        path.is_some() && !changed,
+        path.as_deref().and_then(app_paths::codex_app_version),
         codex_desktop_mirror::inspect_desktop_mirror_environment(),
-    )
+    );
+    if changed {
+        result.payload.invalid_path = true;
+        result.payload.replacement_path = path.and_then(|p| p.to_str().map(str::to_owned));
+        result.message = "原应用路径已失效或已更新，请确认应用位置。".into();
+    }
+    result
+}
+
+fn save_host_choice(store: &SettingsStore, path: &str) -> Result<String, &'static str> {
+    let path = std::path::Path::new(path.trim());
+    let invalid = "请选择包含 Codex 的新版 ChatGPT 或旧版 Codex 桌面应用。ChatGPT Classic 和命令行工具无法启动 Z8。";
+    if !path.is_absolute() {
+        return Err(invalid);
+    }
+    let dir = app_paths::normalize_codex_app_path(path).ok_or(invalid)?;
+    let normalized = dir.to_str().ok_or(invalid)?;
+    // Merge only the path into the latest settings, never a stale form snapshot.
+    store
+        .save_codex_app_path(normalized)
+        .map_err(|_| "无法保存应用路径，请检查设置文件权限后重试。")?;
+    Ok(normalized.to_owned())
+}
+
+#[tauri::command]
+pub fn z8_confirm_host(app_path: String) -> Result<String, &'static str> {
+    save_host_choice(&SettingsStore::default(), &app_path)
 }
 
 /// An explicit UI confirmation is required even if this command is invoked
@@ -329,6 +383,64 @@ pub fn z8_cancel_host_install() -> CommandResult<HostInstallPayload> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_path_returns_a_proposal_while_a_valid_override_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp
+            .path()
+            .join("OpenAI.Codex_26.1.0.0_x64__abc")
+            .join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("ChatGPT.exe"), "").unwrap();
+        let stale = tmp.path().join("missing");
+        for (requested, saved) in [(None, stale.to_str()), (stale.to_str(), None)] {
+            let (proposal, changed) = check_host_location(requested, saved, |_| Some(app.clone()));
+            assert!(changed);
+            assert_eq!(proposal.as_ref(), Some(&app));
+        }
+        let (_, changed) =
+            check_host_location(app.to_str(), stale.to_str(), |_| panic!("no fallback"));
+        assert!(!changed);
+        let (absent, changed) = check_host_location(None, stale.to_str(), |_| None);
+        assert!(changed && absent.is_none());
+    }
+
+    #[test]
+    fn confirm_validates_again_and_only_updates_the_application_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = tmp.path().join("settings.json");
+        let raw =
+            r#"{"codexAppPath":"stale","futureSetting":"preserve","providerSyncEnabled":true}"#;
+        std::fs::write(&settings, raw).unwrap();
+        let store = SettingsStore::new(settings.clone());
+        let app = tmp
+            .path()
+            .join("OpenAI.Codex_26.1.0.0_x64__abc")
+            .join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("ChatGPT.exe");
+        assert!(save_host_choice(&store, app.to_str().unwrap()).is_err());
+        assert!(save_host_choice(&store, "relative/path").is_err());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), raw);
+        std::fs::write(&exe, "").unwrap();
+        let path = save_host_choice(&store, exe.to_str().unwrap()).unwrap();
+        assert_eq!(std::path::Path::new(&path), app);
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(data["futureSetting"], "preserve");
+        assert_eq!(data["providerSyncEnabled"], true);
+        assert_eq!(data["codexAppPath"], path);
+        let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        expected["codexAppPath"] = serde_json::json!(path);
+        assert_eq!(data, expected);
+        std::fs::write(&settings, "not valid settings").unwrap();
+        assert!(save_host_choice(&store, exe.to_str().unwrap()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "not valid settings"
+        );
+    }
 
     #[test]
     fn each_eligible_environment_selects_only_its_matching_asset() {

@@ -20,6 +20,22 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = arm64
           mkdir -p probe
+          cat >> crates/codex-plus-core/src/lib.rs <<'RS'
+
+          #[cfg(all(test, target_os = "macos"))]
+          #[test]
+          #[ignore = "Run only on a Mac with the official desktop installed"]
+          fn candidate_desktop_probe() {
+              let host = app_paths::find_macos_codex_app_default().expect("desktop not found");
+              let normalized = app_paths::normalize_codex_app_path(&host).expect("invalid desktop");
+              assert_eq!(normalized, host);
+              eprintln!("Detected desktop: {:?}", host.file_name().unwrap());
+              if let Some(cli) = app_paths::find_bundled_codex_cli(&host) {
+                  assert!(app_paths::normalize_codex_app_path(&cli).is_none());
+                  eprintln!("Embedded CLI excluded");
+              }
+          }
+          RS
           cargo test --locked -p codex-plus-core --lib --no-run --message-format=json > "$RUNNER_TEMP/target.json"
           python3 - "$RUNNER_TEMP/target.json" <<'PY'
           import json, shutil, sys
@@ -48,6 +64,16 @@ jobs:
           npm run vite:build
       - name: Build Manager and launcher
         run: |
+          set -euo pipefail
+          # Test packages must never select the installed Manager's vault.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/codex-plus-core/src/z8_secure_store.rs")
+          src = p.read_text()
+          key = 'pub const Z8_CREDENTIAL_SERVICE: &str = "com.z8.codex.manager";'
+          assert src.count(key) == 1
+          p.write_text(src.replace(key, key.replace(".manager", ".manager.qa146b")))
+          PY
           cargo build --locked
           MACOS_BUILD_NUMBER="$GITHUB_RUN_NUMBER" BINARY_DIR="$PWD/target/debug" bash scripts/installer/macos/package-dmg.sh 1.4.6 arm64
           ditto -c -k --keepParent dist/macos/stage candidate.zip

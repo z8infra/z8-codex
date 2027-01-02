@@ -974,7 +974,8 @@ impl LaunchHooks for DefaultLaunchHooks {
         let native_menu_inspector_port =
             native_menu_localization_enabled.then(|| select_native_menu_inspector_port(debug_port));
         let launch_extra_args = codex_extra_args_for_launch(settings, extra_args);
-        if cfg!(windows) {
+        let api_home = crate::official_accounts::separate_api_home();
+        if cfg!(windows) && api_home.is_none() {
             let activation = if let Some(inspector_port) = native_menu_inspector_port {
                 build_packaged_activation_with_native_menu_inspector(
                     app_dir,
@@ -1064,7 +1065,11 @@ impl LaunchHooks for DefaultLaunchHooks {
             let executable = command
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("macOS open command is empty"))?;
-            let child = Command::new(executable)
+            let mut open = Command::new(executable);
+            if let Some(home) = api_home.as_ref() {
+                open.arg("--env").arg(format!("CODEX_HOME={}", home.display()));
+            }
+            let child = open
                 .args(&command[1..])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1095,6 +1100,9 @@ impl LaunchHooks for DefaultLaunchHooks {
             .first()
             .ok_or_else(|| anyhow::anyhow!("Codex command is empty"))?;
         let mut child_command = Command::new(executable);
+        if let Some(home) = api_home {
+            child_command.env("CODEX_HOME", home);
+        }
         child_command
             .args(&command[1..])
             .stdout(Stdio::null())

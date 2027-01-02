@@ -1367,6 +1367,7 @@ pub fn ensure_z8_provider_applied_for_launch() -> anyhow::Result<()> {
                 .find(|key| ApiKeyStatus::from(key.status.as_str()).is_usable())
         })
         .ok_or_else(|| anyhow::anyhow!("当前 Z8 账户没有可用 API Key"))?;
+    codex_plus_core::official_accounts::prepare_api_home()?;
     apply_z8_supplier_profile(key)
         .map_err(|error| anyhow::anyhow!("启动前同步 Z8 供应商配置失败：{error}"))
 }
@@ -1422,6 +1423,21 @@ pub async fn z8_apply_key(key_id: String) -> CommandResult<Z8AccountPayload> {
         return command_error("所选 API Key 当前不可用");
     }
     let changed_key = selected_supplier_key_id(&keys).as_deref() != Some(key.id.as_str());
+    match codex_plus_core::official_accounts::defer_api_changes() {
+        Ok(true) => {
+            let store = SettingsStore::default();
+            let save = store.load().and_then(|mut settings| {
+                prepare_z8_supplier_profile(&mut settings, key)?;
+                store.save(&settings)
+            });
+            if save.is_err() {
+                return command_error("无法保存备用 API Key，原配置已保留");
+            }
+            return successful("API Key 已保存，使用 Z8 API 启动时生效", account_payload(&keys, Some(&session)));
+        }
+        Err(_) => return command_error("无法确认当前登录方式，未修改配置"),
+        Ok(false) => {}
+    }
     if let Err(error) = apply_z8_supplier_profile(key) {
         return command_error(format!("写入 Z8 供应商配置失败：{error}"));
     }
@@ -1475,7 +1491,7 @@ pub fn z8_reset_supplier_profile() -> CommandResult<Z8AccountPayload> {
         return command_error(format!("恢复 Z8 默认配置失败：{error}"));
     }
     let home = default_codex_home_dir();
-    let result = if key.is_some() {
+    let result = if key.is_some() && !codex_plus_core::official_accounts::defer_api_changes().unwrap_or(true) {
         codex_plus_core::relay_switch::switch_relay_profile_in_home(
             &store,
             &home,

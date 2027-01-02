@@ -1,6 +1,7 @@
 mod account_challenges;
 pub mod commands;
 pub mod host_mirror_commands;
+mod official_commands;
 pub mod install;
 pub mod z8_commands;
 
@@ -73,7 +74,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::backend_version,
             commands::startup_options,
+            official_commands::official_accounts,
             host_mirror_commands::z8_host_status,
+            host_mirror_commands::z8_confirm_host,
             host_mirror_commands::z8_install_host,
             host_mirror_commands::z8_cancel_host_install,
             commands::consume_pending_manager_navigation,

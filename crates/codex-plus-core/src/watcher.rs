@@ -99,6 +99,7 @@ pub fn codex_process_ids<'a>(processes: impl IntoIterator<Item = (u32, &'a str)>
 }
 
 fn is_windowsapps_codex_app_process(executable: &str) -> bool {
+    let original = std::path::Path::new(executable);
     let executable = executable.replace('/', "\\").to_ascii_lowercase();
     let Some((_, after_windows_apps)) = executable.split_once("\\windowsapps\\") else {
         return false;
@@ -106,9 +107,12 @@ fn is_windowsapps_codex_app_process(executable: &str) -> bool {
     let Some((package_name, after_package)) = after_windows_apps.split_once('\\') else {
         return false;
     };
-    let supported_package = crate::app_paths::is_supported_windows_app_package_name(package_name)
-        || package_name.starts_with("openai.chatgpt-desktop_");
-    supported_package
+    let ambiguous = package_name.starts_with("openai.chatgpt-desktop_");
+    crate::app_paths::is_supported_windows_app_package_name(package_name)
+        && (!ambiguous
+            || original
+                .parent()
+                .is_some_and(crate::app_paths::has_codex_component))
         && after_package.starts_with("app\\")
         && !after_package.starts_with("app\\resources\\")
         && after_package
@@ -304,7 +308,11 @@ mod process_identity_tests {
             "  46 /usr/bin/open -W -a /Applications/ChatGPT.app",
         ];
 
-        assert_eq!(macos_codex_process_ids(processes), vec![11, 42]);
+        // The test must not depend on applications installed on the test Mac.
+        assert_eq!(
+            macos_codex_process_ids_with(processes, |_| Some("com.openai.codex".into())),
+            vec![11, 42]
+        );
     }
 
     #[cfg(windows)]
@@ -437,12 +445,33 @@ pub fn find_codex_processes_from_snapshot(
             .map(|(pid, path)| (*pid, path.as_str())),
     );
 
-    // Local/portable installs use Codex.exe as the Electron main process. Do not match
-    // lowercase codex.exe here; that is commonly the CLI binary. ChatGPT.exe is accepted
-    // only for packaged Store apps above, because the standalone ChatGPT app can be a
-    // normal ChatGPT session rather than Codex.
+    // Never classify standalone ChatGPT by name alone. Require the same
+    // desktop and embedded Codex resources as the install detector. Keep
+    // ignoring lower-case codex.exe here because that is commonly the CLI.
     for process in processes {
-        if process.exe_file == "Codex.exe" {
+        if process.exe_file == "ChatGPT.exe" {
+            if process.executable_path.as_deref().is_some_and(|exe| {
+                !exe.to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+                    .contains("\\windowsapps\\")
+                    && crate::app_paths::normalize_codex_app_path(exe).is_some()
+                    && exe
+                        .parent()
+                        .is_some_and(crate::app_paths::has_codex_component)
+            }) {
+                ids.push(process.process_id);
+            }
+        } else if process.exe_file == "Codex.exe" {
+            if process.executable_path.as_ref().is_some_and(|path| {
+                let path = path
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                path.contains("\\windowsapps\\") || path.contains("\\resources\\")
+            }) {
+                continue;
+            }
             ids.push(process.process_id);
         }
     }
@@ -1135,10 +1164,8 @@ fn wait_for_launcher_exit_with(
     }
 }
 
-
 #[cfg(any(target_os = "macos", test))]
-const MACOS_CODEX_BUNDLE_IDENTIFIER: &str = "com.openai.codex";
-
+use crate::app_paths::is_macos_codex_bundle_identifier;
 
 #[cfg(any(target_os = "macos", test))]
 fn is_macos_codex_desktop_main_with(
@@ -1163,11 +1190,9 @@ fn is_macos_codex_desktop_main_with(
         return is_macos_codex_bundle_identifier(&identifier);
     }
 
-    // 二级判据：读不到 bundle id 时才退回可执行名。
-    matches!(
-        executable_name,
-        "Codex" | "Codex Dev" | "ChatGPT" | "ChatGPT Dev"
-    )
+    // Without an identifier, ChatGPT may be Classic. Only the legacy
+    // Codex-specific process names are unambiguous.
+    matches!(executable_name, "Codex" | "Codex Dev")
 }
 
 
@@ -1193,27 +1218,7 @@ fn macos_codex_process_ids_with<'a>(
 
 #[cfg(target_os = "macos")]
 fn read_macos_bundle_identifier(app_dir: &Path) -> Option<String> {
-    let plist = std::fs::read_to_string(app_dir.join("Contents").join("Info.plist")).ok()?;
-    plist_string_value(&plist, "CFBundleIdentifier")
-}
-
-
-#[cfg(any(target_os = "macos", test))]
-fn plist_string_value(plist: &str, key: &str) -> Option<String> {
-    let (_, after_key) = plist.split_once(&format!("<key>{key}</key>"))?;
-    let (_, after_open) = after_key.split_once("<string>")?;
-    let (value, _) = after_open.split_once("</string>")?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
-
-#[cfg(any(target_os = "macos", test))]
-fn is_macos_codex_bundle_identifier(identifier: &str) -> bool {
-    identifier == MACOS_CODEX_BUNDLE_IDENTIFIER
-        || identifier
-            .strip_prefix(MACOS_CODEX_BUNDLE_IDENTIFIER)
-            .is_some_and(|suffix| suffix.starts_with('.'))
+    crate::app_paths::macos_app_plist_value(app_dir, "CFBundleIdentifier")
 }
 
 
@@ -1240,9 +1245,9 @@ use super::*;
         );
     }
 
-#[test]
+    #[test]
     fn macos_codex_scan_falls_back_to_executable_name_without_bundle_identifier() {
-        assert!(is_macos_codex_desktop_main_with(
+        assert!(!is_macos_codex_desktop_main_with(
             "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
             |_| None
         ));
@@ -1284,14 +1289,16 @@ use super::*;
 </plist>
 "#;
 
+        let temp = tempfile::tempdir().unwrap();
+        let contents = temp.path().join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        let field = |key| crate::app_paths::macos_app_plist_value(temp.path(), key);
         assert_eq!(
-            plist_string_value(plist, "CFBundleIdentifier").as_deref(),
+            field("CFBundleIdentifier").as_deref(),
             Some("com.openai.chat")
         );
-        assert_eq!(
-            plist_string_value(plist, "CFBundleName").as_deref(),
-            Some("ChatGPT")
-        );
-        assert_eq!(plist_string_value(plist, "CFBundleVersion"), None);
+        assert_eq!(field("CFBundleName").as_deref(), Some("ChatGPT"));
+        assert_eq!(field("CFBundleVersion"), None);
     }
 }

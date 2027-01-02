@@ -5,6 +5,8 @@ export type HostStatus = {
   supported: boolean;
   platform: string;
   version?: string | null;
+  invalidPath?: boolean;
+  replacementPath?: string | null;
   selectedAsset?: string | null;
   resumable?: boolean;
   reason?: string | null;
@@ -23,7 +25,7 @@ type HostInstallResult = {
   resumable?: boolean;
 };
 
-export type HostInstallPhase = "idle" | "checking" | "download" | "verify" | "install" | "paused" | "complete" | "failed";
+export type HostInstallPhase = "choosing" | "idle" | "checking" | "download" | "verify" | "install" | "paused" | "complete" | "failed";
 
 export type HostInstallState = {
   open: boolean;
@@ -65,6 +67,7 @@ export class HostInstallFlow {
   private state: HostInstallState = initialState;
   private listener: ((state: HostInstallState) => void) | null = null;
   private revision = 0;
+  private attemptedPath: string | undefined;
   private lastProgressAt = 0;
   private lastProgressBytes = 0;
   private progressInitialized = false;
@@ -89,7 +92,7 @@ export class HostInstallFlow {
   }
 
   close(): void {
-    if (isBusy(this.state.phase)) return;
+    if (isBusy(this.state.phase) || this.state.phase === "choosing") return;
     // A late check must not reopen a dialog the user just dismissed or start
     // the waiting launch action after dismissal.
     // The first startup check runs while the dialog is still closed, so its
@@ -100,7 +103,8 @@ export class HostInstallFlow {
   }
 
   async check(openWhenMissing: boolean, appPath?: string): Promise<boolean> {
-    if (isBusy(this.state.phase)) return false;
+    if (isBusy(this.state.phase) || this.state.phase === "choosing") return false;
+    this.attemptedPath = appPath;
     const revision = ++this.revision;
     if (this.state.open) this.update({ phase: "checking", error: null });
     try {
@@ -128,7 +132,7 @@ export class HostInstallFlow {
         phase: "idle",
         error: null,
         progress: null,
-        resumable: Boolean(host.resumable),
+        resumable: !host.replacementPath && Boolean(host.resumable),
         speedBytesPerSecond: 0,
         cancelRequested: false,
       });
@@ -140,13 +144,42 @@ export class HostInstallFlow {
           phase: "failed",
           host: null,
           progress: null,
-          error: "暂时无法确认本机是否已安装 Codex 桌面版。请重试检测。",
+          error: "暂时无法确认是否已安装新版 ChatGPT 或旧版 Codex，请重新检测。",
           speedBytesPerSecond: 0,
           cancelRequested: false,
         });
       }
       return false;
     }
+  }
+
+  recheck(): Promise<boolean> {
+    return this.check(true, this.attemptedPath);
+  }
+
+  async chooseHost(choose: () => Promise<string | null>, save: (path: string) => Promise<void>): Promise<boolean> {
+    const previous = this.state;
+    if (!previous.open || isBusy(previous.phase) || ["checking", "choosing", "complete"].includes(previous.phase)) return false;
+    ++this.revision;
+    this.update({ phase: "choosing", error: null });
+    try {
+      const path = await choose();
+      if (!path) {
+        this.update(previous);
+        return false;
+      }
+      await save(path);
+    } catch (error) {
+      this.update({
+        ...previous,
+        error: typeof error === "string" ? error : "无法选择应用，请重新选择桌面应用或点击“重新检测”。",
+      });
+      return false;
+    }
+    // Recheck the persisted setting, never the rejected override. Confirmation
+    // only changes the host path, it cannot start a download or launch a host.
+    this.update({ phase: "checking", resumable: false });
+    return this.check(true);
   }
 
   async requireHost(appPath: string): Promise<boolean> {
@@ -157,7 +190,7 @@ export class HostInstallFlow {
 
   async install(): Promise<boolean> {
     if (!this.state.open || !this.state.host?.supported || !this.state.host.selectedAsset || this.state.host.installed
-      || this.state.phase === "checking" || isBusy(this.state.phase)) {
+      || this.state.host.replacementPath || this.state.phase === "choosing" || this.state.phase === "checking" || isBusy(this.state.phase)) {
       return false;
     }
     this.lastProgressAt = Date.now();
@@ -218,10 +251,10 @@ export class HostInstallFlow {
     }
     this.update({ phase: "checking" });
     const installed = await this.check(true);
-    if (!installed && this.state.host?.installed === false) {
+    if (!installed && this.state.host?.installed === false && !this.state.host.replacementPath) {
       this.update({
         phase: "failed",
-        error: installMessage || this.state.host.message || "安装流程已结束，但仍未检测到 Codex 桌面版。请重试检测。",
+        error: installMessage || this.state.host.message || "安装流程已结束，但仍未检测到新版 ChatGPT 或旧版 Codex，请重新检测。",
       });
     }
     return installed;

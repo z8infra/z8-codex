@@ -133,6 +133,40 @@ async fn launcher_main(
         hooks.shutdown_helper(options.helper_port).await;
         return Ok(());
     }
+    // The direct shortcut follows the last successful account choice. Never
+    // restore API credentials or run provider sync in an official profile.
+    let explicit_api = _args.iter().any(|arg| arg == "--use-z8-api");
+    if !explicit_api {
+        if let Some(id) = codex_plus_core::official_accounts::selected()? {
+            if codex_plus_core::official_accounts::desktop_running() {
+                // Never spawn the API host to focus an official profile.
+                #[cfg(windows)]
+                for pid in codex_plus_core::watcher::find_codex_processes() {
+                    if codex_plus_core::windows_activate_process_window(pid) {
+                        break;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .args(["-b", "com.openai.codex"])
+                        .status();
+                }
+                return Ok(());
+            }
+            if let Err(error) = codex_plus_core::official_accounts::launch_official(&id, false, false).await {
+                open_manager_for_z8_onboarding()?;
+                return Err(error);
+            }
+            options.status_store.save_latest(&LaunchStatus {
+                status: "running".into(),
+                message: "ChatGPT desktop launched".into(),
+                started_at_ms: current_timestamp_ms(),
+                debug_port: None, helper_port: None, codex_app: None, aumid: None,
+            })?;
+            return Ok(());
+        }
+    }
     if should_open_z8_manager_for_onboarding() {
         open_manager_for_z8_onboarding()?;
         return Ok(());
@@ -175,6 +209,9 @@ async fn launcher_main(
     }
     let hooks = LauncherHooks::default();
     let handle = launch_and_inject_with_hooks(options, &hooks).await?;
+    if explicit_api {
+        codex_plus_core::official_accounts::api_selected()?;
+    }
     handle.wait_for_codex_exit().await?;
     Ok(())
 }
@@ -346,6 +383,7 @@ fn sync_z8_supplier_profile_for_launch(account: &PersistedAccount) -> anyhow::Re
         .or_else(|| account.keys.iter().find(|key| is_active_z8_key(key)))
         .ok_or_else(|| anyhow::anyhow!("当前 Z8 账户没有可用 API Key"))?;
     prepare_z8_supplier_profile(&mut next, key)?;
+    codex_plus_core::official_accounts::prepare_api_home()?;
     let home = codex_plus_core::codex_home::default_codex_home_dir();
     codex_plus_core::relay_switch::switch_relay_profile_in_home(
         &store,
@@ -496,7 +534,9 @@ fn should_open_z8_manager_for_missing_host(options: &LaunchOptions) -> bool {
 }
 
 fn host_available_for_launch(explicit: Option<&Path>, saved: Option<&str>) -> bool {
-    codex_plus_core::app_paths::resolve_codex_app_dir_with_saved(explicit, saved).is_some()
+    use codex_plus_core::app_paths::{resolve_codex_app_dir_with_saved, saved_host_changed};
+    let detected = resolve_codex_app_dir_with_saved(explicit, saved);
+    detected.is_some() && (explicit.is_some() || !saved_host_changed(saved, detected.as_deref()))
 }
 
 fn open_manager_for_missing_host() -> anyhow::Result<()> {
@@ -1480,6 +1520,7 @@ mod tests {
         // An explicit but invalid host path cannot be replaced silently by an
         // unrelated installed copy; the Manager can explain the recovery.
         assert!(!host_available_for_launch(Some(Path::new("")), None));
+        assert!(!host_available_for_launch(None, Some("missing-previous-desktop/Old.app")));
         let source = include_str!("main.rs");
         let host_check = source
             .find("should_open_z8_manager_for_missing_host(&options)")

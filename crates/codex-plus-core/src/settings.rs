@@ -958,6 +958,16 @@ impl SettingsStore {
         atomic_write(&self.path, &bytes)
     }
 
+    /// Repair only the host preference. Preserve all account, provider and
+    /// unrecognized fields verbatim as JSON values, including tool shards.
+    pub fn save_codex_app_path(&self, path: &str) -> anyhow::Result<()> {
+        let mut raw = self.load_raw_object()?;
+        serde_json::from_value::<BackendSettings>(Value::Object(raw.clone()))
+            .context("无法读取原有设置，已取消路径更新")?;
+        raw.insert("codexAppPath".to_string(), Value::String(path.to_owned()));
+        atomic_write(&self.path, &serde_json::to_vec_pretty(&raw)?)
+    }
+
     pub fn update(&self, payload: Value) -> anyhow::Result<BackendSettings> {
         let Value::Object(payload) = payload else {
             return self.load();

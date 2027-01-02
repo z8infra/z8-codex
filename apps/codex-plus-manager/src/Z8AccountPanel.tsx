@@ -258,7 +258,7 @@ type LaunchState = "idle" | "starting" | "started" | "failed";
 const LAUNCH_TIMEOUT_MS = 45_000;
 
 export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: {
-  /** Resolves true (or any non-false value) once the parent launch flow completes. */
+  /** False means failure. An explicitly cancelled API switch resolves without a value. */
   onLaunch?: () => boolean | void | Promise<boolean | void>;
   onReset?: () => Promise<boolean>;
   onAuthenticated?: () => void;
@@ -845,9 +845,10 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
       commitAccount(result, keyId);
       setProviderAppliedKey(keyId);
       const usagePromise = refreshUsage ? loadUsage(keyId, true) : Promise.resolve();
-      const healthyPromise = handleCheck(keyId);
-      const [healthy] = await Promise.all([healthyPromise, usagePromise]);
-      setNotice(healthy ? "Z8 Provider 已配置且可用" : "Z8 Provider 已写入，但健康检查未通过");
+      // Even a saved-only API key must pass the normal health check before
+      // the explicit API launch button can be enabled.
+      const [healthy] = await Promise.all([handleCheck(keyId), usagePromise]);
+      setNotice(healthy ? result.message : "API Key 已保存，但健康检查未通过");
       return healthy;
     } else if (result) {
       setNotice(accountFailureMessage(result.message, account.authenticated));
@@ -956,7 +957,10 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
       const result = await onLaunch();
       if (requestId !== launchRequestId.current) return;
       clearLaunchTimeout();
-      if (result === false) {
+      if (result === undefined) {
+        updateLaunchState("idle");
+        setNotice("已取消切换，保留当前登录方式。");
+      } else if (result === false) {
         updateLaunchState("failed");
         setNotice("Codex 启动失败，请检查安装状态后重试。");
       } else {
@@ -978,20 +982,15 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
     || launchState === "starting";
   const launchButtonLabel = launchState === "starting"
     ? "启动中…"
-    : launchState === "started"
-      ? "打开 Codex"
-      : launchState === "failed"
-        ? "重试启动"
-        : "启动 Codex";
+    : launchState === "failed" ? "重试使用 Z8 API 启动" : "使用 Z8 API 启动";
 
   return (
     <div className={`z8-account-page${authModal ? " z8-account-auth-page" : ""}`}>
       <div className={authModal ? "z8-auth-stage" : "z8-account-panel-stage"}>
       <Card
         aria-labelledby={authModal ? authTitleId : undefined}
-        aria-modal={authModal ? true : undefined}
         className={`panel${authModal ? " z8-auth-modal" : ""}`}
-        role={authModal ? "dialog" : undefined}
+        role={authModal ? "region" : undefined}
       >
         {authModal ? <CardHeader className="panel-head z8-auth-modal-header">
           <div className="z8-auth-title-group">

@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 
 pub fn default_codex_home_dir() -> PathBuf {
+    crate::official_accounts::separate_api_home().unwrap_or_else(original_codex_home_dir)
+}
+
+pub(crate) fn original_codex_home_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|path| codex_home_env_dir_is_valid(path))

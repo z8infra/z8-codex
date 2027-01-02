@@ -413,6 +413,24 @@
       "path": "scripts/security/test_public_privacy.py",
       "sha256": "f126dd10c89387c5b853547456f480f331947e2707c4a64bde89e009b87fcc53",
       "reason": "Synthetic address in privacy enforcement regression test; exception applies only to this test source."
+    },
+    {
+      "kind": "email",
+      "path": "apps/codex-plus-manager/src/official-account-flow.test.ts",
+      "sha256": "34657fd697457c69244beb91db2c5bc3ae65ac924fd3f7843b9816057ab9f988",
+      "reason": "Synthetic example.invalid address for account display unit tests only."
+    },
+    {
+      "kind": "email",
+      "path": "crates/codex-plus-core/src/official_accounts/rpc.rs",
+      "sha256": "d32f149d80f0e637acebe348276118ae146d643ef6e3507fa8f51d8671c5aab3",
+      "reason": "Rejected userinfo URL in login origin validation test. No credential."
+    },
+    {
+      "kind": "email",
+      "path": "crates/codex-plus-core/src/official_accounts/tests.rs",
+      "sha256": "9dc98d058b1d6f4688703fdded7387b1851cddf5e946b37e324c029fc811905f",
+      "reason": "Synthetic example.invalid address for workspace separation unit tests only."
     }
   ]
 }
