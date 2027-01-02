@@ -21,8 +21,8 @@ use std::{
 use tokio::sync::Notify;
 
 pub const CODEX_DESKTOP_MIRROR_MANIFEST_URL: &str =
-    "https://download.z8.hk/z8-launch/codex-mirror/latest.json";
-const PUBLIC_ORIGIN: &str = "https://download.z8.hk/";
+    "https://download.z8hk.xyz/z8-launch/codex-mirror/latest.json";
+const PUBLIC_ORIGIN: &str = "https://download.z8hk.xyz/";
 const MIRROR_PATH: &str = "z8-launch/codex-mirror/";
 const WINDOWS_X64_ASSET: &str = "Codex-windows-x64.msix";
 #[cfg(test)]
@@ -116,6 +116,10 @@ pub enum DesktopMirrorUnsupportedReason {
 pub struct MissingMirrorAsset {
     pub target: &'static str,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Could not retrieve the Codex Desktop mirror manifest")]
+pub struct MirrorManifestUnavailable;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Codex Desktop installation cancelled")]
@@ -545,7 +549,10 @@ where
         total: 0,
     });
     let manifest_url = endpoint.manifest_url();
-    let manifest_bytes = control.run(fetch_manifest(client, &manifest_url)).await?;
+    let manifest_bytes = control
+        .run(fetch_manifest(client, &manifest_url))
+        .await
+        .context(MirrorManifestUnavailable)?;
     let manifest: MirrorManifest = serde_json::from_slice(&manifest_bytes)
         .context("Codex Desktop mirror manifest has an invalid schema")?;
     let asset = validate_manifest(&manifest, endpoint, target)?;
@@ -1985,7 +1992,7 @@ mod tests {
         let parts = vec![
             MirrorPart {
                 filename: "part-0000".into(),
-                mirror_url: "https://download.z8.hk/part-0000".into(),
+                mirror_url: "https://download.z8hk.xyz/part-0000".into(),
                 size_bytes: first.len() as u64,
                 sha256: digest(first),
                 encoding: "identity".into(),
@@ -1993,7 +2000,7 @@ mod tests {
             },
             MirrorPart {
                 filename: "part-0001".into(),
-                mirror_url: "https://download.z8.hk/part-0001".into(),
+                mirror_url: "https://download.z8hk.xyz/part-0001".into(),
                 size_bytes: second.len() as u64,
                 sha256: digest(second),
                 encoding: "identity".into(),
@@ -2496,6 +2503,10 @@ mod tests {
     fn production_entry_is_pinned_to_public_origin() {
         let endpoint = MirrorEndpoint::production();
         assert_eq!(endpoint.manifest_url(), CODEX_DESKTOP_MIRROR_MANIFEST_URL);
+        assert_eq!(
+            endpoint.part_url("bundle-test", "Codex-macos-arm64.dmg.part-0000"),
+            "https://download.z8hk.xyz/z8-launch/codex-mirror/bundle-test/Codex-macos-arm64.dmg.part-0000"
+        );
     }
 
     #[test]

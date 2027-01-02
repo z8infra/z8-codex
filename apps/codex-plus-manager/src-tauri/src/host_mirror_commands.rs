@@ -132,6 +132,11 @@ fn install_failure_message(error: &anyhow::Error) -> &'static str {
         .is_some()
     {
         "当前设备对应的 Z8 镜像资源尚未发布。请稍后重试，或从 Codex 官方渠道手动安装。"
+    } else if error
+        .downcast_ref::<codex_desktop_mirror::MirrorManifestUnavailable>()
+        .is_some()
+    {
+        "暂时无法获取 Z8 下载清单。请稍后重试，或从 OpenAI 官网安装 Codex 桌面版，再回来点「重新检测」。"
     } else if let Some(error) = error
         .downcast_ref::<codex_desktop_mirror::WindowsPackageInstallError>()
     {
@@ -380,6 +385,12 @@ mod tests {
         });
         assert!(install_failure_message(&missing).contains("镜像资源尚未发布"));
         assert!(!install_failure_message(&missing).contains("macos-arm64"));
+
+        let offline = anyhow::anyhow!("private network detail")
+            .context(codex_desktop_mirror::MirrorManifestUnavailable);
+        let message = install_failure_message(&offline);
+        assert!(message.contains("下载清单") && message.contains("重新检测"));
+        assert!(!message.contains("private network detail"));
 
         let other = anyhow::anyhow!("private local path or mirror URL");
         assert!(!install_failure_message(&other).contains("private local path"));
