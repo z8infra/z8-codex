@@ -11,10 +11,13 @@ const background = await readFile(
   new URL("../../../assets/installer/macos/dmg-background.svg", import.meta.url),
   "utf8",
 );
-assert.match(background, /Z8 Codex 安装指南/);
-assert.match(background, /Z8 Codex 和 Z8 Codex 管理工具/);
+assert.match(background, /把左边两个应用分别拖到右边的「应用程序」文件夹/);
+assert.match(background, /先双击「Z8 Codex 管理工具」/);
+assert.match(background, /安装必读\.txt/);
+assert.match(background, /隐私与安全性/);
+assert.match(background, /仍要打开/);
 assert.doesNotMatch(background, /Codex\+\+/);
-assert.match(background, /width="1200" height="760" viewBox="0 0 1200 760"/);
+assert.match(background, /width="960" height="600" viewBox="0 0 960 600"/);
 const start = source.indexOf('DMG_WORK_DIR="$(mktemp');
 assert.ok(start >= 0, "the real DMG lifecycle must be exercised");
 const preflightStart = source.indexOf("validate_bundle_version() {");

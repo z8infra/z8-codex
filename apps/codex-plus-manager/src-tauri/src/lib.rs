@@ -166,6 +166,7 @@ pub fn run() {
             manager_hide_to_tray,
             update_tray_labels,
             z8_commands::z8_account_status,
+            z8_commands::z8_unlock_account,
             z8_commands::z8_auth_settings,
             z8_commands::z8_send_verification_code,
             z8_commands::z8_login,

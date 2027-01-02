@@ -190,6 +190,29 @@ async fn launcher_main(
 /// contents; the Manager owns the full credential lifecycle and remains the
 /// only UI that receives account data.
 ///
+#[cfg(target_os = "macos")]
+fn should_open_z8_manager_for_onboarding() -> bool {
+    use codex_plus_core::install::{companion_binary_path, MANAGER_BINARY};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(manager) = companion_binary_path(MANAGER_BINARY).canonicalize() else {
+        return true;
+    };
+    // The sibling Manager validates the current snapshot before spawning us.
+    // For Finder launches ask that same binary for a silent yes/no decision.
+    let mut path = [0u8; 4096];
+    // SAFETY: proc_pidpath receives the exact writable buffer length. Only
+    // inspect its initialized prefix on success. Failure requires preflight.
+    let len = unsafe { libc::proc_pidpath(libc::getppid(), path.as_mut_ptr().cast(), path.len() as u32) };
+    if len > 0 && path.get(..len as usize) == Some(manager.as_os_str().as_bytes()) {
+        return false;
+    }
+    !std::process::Command::new(manager)
+        .arg("--z8-prepare-launch")
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn should_open_z8_manager_for_onboarding() -> bool {
     match Z8SecureStore::new().load() {
         Ok(account) => z8_entry_decision(ensure_z8_provider_for_launch(account.as_ref())),

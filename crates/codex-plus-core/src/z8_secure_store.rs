@@ -1,7 +1,7 @@
 //! Platform credential-store persistence for Z8 account material.
 //!
 //! The manager keeps live credentials in memory, while this module stores the
-//! restart payload in the Windows Credential Manager or macOS Keychain. Linux
+//! restart payload in the Windows Credential Manager or a macOS Keychain-backed encrypted vault. Linux
 //! intentionally returns an explicit unsupported error until a Secret Service
 //! implementation is reviewed and enabled. No fallback to a plaintext file,
 //! environment variable, or command-line argument is permitted.
@@ -9,6 +9,12 @@
 use crate::z8_account::{AccountApiKey, AccountSession};
 use serde_json::{json, Value};
 use thiserror::Error;
+
+#[cfg(any(target_os = "macos", test))]
+mod mac_vault;
+
+#[cfg(target_os = "macos")]
+pub use mac_vault::without_keychain_dialogs;
 
 pub const Z8_CREDENTIAL_SERVICE: &str = "com.z8.codex.manager";
 // Credential Manager identifies generic entries by target alone; Keychain
@@ -69,6 +75,9 @@ impl Z8SecureStore {
         session: &AccountSession,
         keys: &[AccountApiKey],
     ) -> Result<(), SecureStoreError> {
+        #[cfg(target_os = "macos")]
+        return mac_vault::access(false, |vault| vault.save(session, keys));
+        #[cfg(not(target_os = "macos"))]
         self.save_with(
             session,
             keys,
@@ -152,11 +161,23 @@ impl Z8SecureStore {
     /// Load the account snapshot. Missing credentials are a normal first-run
     /// state and return `Ok(None)`.
     pub fn load(&self) -> Result<Option<PersistedAccount>, SecureStoreError> {
+        #[cfg(target_os = "macos")]
+        return mac_vault::access(false, |vault| vault.load(false));
+        #[cfg(not(target_os = "macos"))]
         load_snapshot_with(platform::load)
+    }
+
+    /// Only the explicit account-page action can retry or import old records.
+    #[cfg(target_os = "macos")]
+    pub fn unlock(&self) -> Result<Option<PersistedAccount>, SecureStoreError> {
+        mac_vault::access(true, |vault| vault.load(true))
     }
 
     /// Delete all saved account material during logout.
     pub fn clear(&self) -> Result<(), SecureStoreError> {
+        #[cfg(target_os = "macos")]
+        return mac_vault::access(false, |vault| vault.clear());
+        #[cfg(not(target_os = "macos"))]
         clear_snapshot_with(platform::save, platform::clear)
     }
 }
@@ -469,37 +490,6 @@ mod platform {
         match result {
             Ok(()) => Ok(()),
             Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
-            Err(_) => Err(SecureStoreError::Backend { operation: "clear" }),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod platform {
-    use super::*;
-    use security_framework::passwords::{
-        delete_generic_password, get_generic_password, set_generic_password,
-    };
-
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-
-    pub fn save(target: &str, value: &str) -> Result<(), SecureStoreError> {
-        set_generic_password(Z8_CREDENTIAL_SERVICE, target, value.as_bytes())
-            .map_err(|_| SecureStoreError::Backend { operation: "save" })
-    }
-
-    pub fn load(target: &str) -> Result<Option<String>, SecureStoreError> {
-        match get_generic_password(Z8_CREDENTIAL_SERVICE, target) {
-            Ok(value) => decode_credential_blob(&value).map(Some),
-            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-            Err(_) => Err(SecureStoreError::Backend { operation: "load" }),
-        }
-    }
-
-    pub fn clear(target: &str) -> Result<(), SecureStoreError> {
-        match delete_generic_password(Z8_CREDENTIAL_SERVICE, target) {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
             Err(_) => Err(SecureStoreError::Backend { operation: "clear" }),
         }
     }

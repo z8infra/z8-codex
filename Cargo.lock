@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-core"
-version = "1.4.5"
+version = "1.4.6"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -445,13 +445,14 @@ dependencies = [
  "windows 0.58.0",
  "windows-version",
  "wiremock",
+ "zeroize",
  "zip",
  "zstd",
 ]
 
 [[package]]
 name = "codex-plus-data"
-version = "1.4.5"
+version = "1.4.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -470,13 +471,14 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-launcher"
-version = "1.4.5"
+version = "1.4.6"
 dependencies = [
  "anyhow",
  "async-trait",
  "codex-plus-core",
  "codex-plus-data",
  "directories",
+ "libc",
  "serde_json",
  "tokio",
  "winresource",
@@ -484,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-manager"
-version = "1.4.5"
+version = "1.4.6"
 dependencies = [
  "anyhow",
  "async-trait",

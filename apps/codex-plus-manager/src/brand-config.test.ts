@@ -35,6 +35,9 @@ test("disabled upstream routes stay closed even when opened as a deep link", () 
 
 test("first launch opens the Z8 account flow only for an unauthenticated overview", () => {
   assert.equal(shouldRequireZ8AccountOnStartup({ route: "overview", handledNavigation: false, showUpdate: false, status: "ok", authenticated: false }), true);
+  for (const status of ["keychain_migration", "keychain_locked", "vault_error"]) {
+    assert.equal(shouldRequireZ8AccountOnStartup({ route: "overview", handledNavigation: false, showUpdate: false, status, authenticated: false }), true);
+  }
   assert.equal(shouldRequireZ8AccountOnStartup({ route: "overview", handledNavigation: false, showUpdate: false, status: "ok", authenticated: true }), false);
   assert.equal(shouldRequireZ8AccountOnStartup({ route: "about", handledNavigation: false, showUpdate: false, status: "ok", authenticated: false }), false);
   assert.equal(shouldRequireZ8AccountOnStartup({ route: "overview", handledNavigation: true, showUpdate: false, status: "ok", authenticated: false }), false);

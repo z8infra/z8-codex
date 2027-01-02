@@ -99,7 +99,7 @@ fn persist_account(
     secure_store().save(session, keys)
 }
 
-fn restore_persisted_account() -> Result<(), SecureStoreError> {
+fn restore_persisted_account(_explicit: bool) -> Result<(), SecureStoreError> {
     // Startup restoration and account transitions must share one boundary. A
     // status request can arrive while a login/refresh is committing; without
     // this guard a stale vault snapshot could overwrite that newer session.
@@ -109,7 +109,15 @@ fn restore_persisted_account() -> Result<(), SecureStoreError> {
     if state().sessions.snapshot().is_some() {
         return Ok(());
     }
-    let Some(saved) = secure_store().load()? else {
+    #[cfg(target_os = "macos")]
+    let saved = if _explicit {
+        secure_store().unlock()?
+    } else {
+        secure_store().load()?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let saved = secure_store().load()?;
+    let Some(saved) = saved else {
         return Ok(());
     };
     state()
@@ -746,10 +754,33 @@ fn persist_current_keys(
 
 #[tauri::command]
 pub fn z8_account_status() -> CommandResult<Z8AccountPayload> {
+    read_account(false)
+}
+
+#[tauri::command]
+pub async fn z8_unlock_account() -> CommandResult<Z8AccountPayload> {
+    tauri::async_runtime::spawn_blocking(|| read_account(true))
+        .await
+        .unwrap_or_else(|_| command_error("读取账户中断，请重试"))
+}
+
+fn read_account(explicit: bool) -> CommandResult<Z8AccountPayload> {
     if let Err(error) = ensure_z8_supplier_profile_template() {
         return command_error(format!("无法初始化 Z8 供应商配置：{error}"));
     }
-    if let Err(error) = restore_persisted_account() {
+    if let Err(error) = restore_persisted_account(explicit) {
+        #[cfg(target_os = "macos")]
+        {
+            let (status, message) = match error {
+                SecureStoreError::Backend { operation: "migration" } =>
+                    ("keychain_migration", "检测到旧版 Z8 账户。迁移后，管理工具会用一把钥匙串密钥保护账户和所有 API Key。"),
+                SecureStoreError::Backend { operation: "keychain" } =>
+                    ("keychain_locked", "未获得钥匙串访问权限，已暂停读取。原有账户和 API Key 仍然保留。"),
+                _ => ("vault_error", "无法安全读取已保存的账户。为保护数据，已停止写入。请检查磁盘空间和钥匙串，保留原文件后重试。"),
+            };
+            return CommandResult { status: status.into(), message: message.into(), payload: Z8AccountPayload::default() };
+        }
+        #[cfg(not(target_os = "macos"))]
         return command_error(format!("无法读取 Z8 安全凭据：{error}"));
     }
     let current = state().sessions.snapshot();
@@ -1363,6 +1394,17 @@ pub async fn z8_apply_key(key_id: String) -> CommandResult<Z8AccountPayload> {
         Ok(keys) => keys,
         Err(error) => return account_error(error),
     };
+    // An automatic apply after import must not replace the restored account
+    // with an incomplete response that does not even contain its selected key.
+    #[cfg(target_os = "macos")]
+    {
+        let old = state().keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !keys.iter().any(|key| key.id == key_id)
+            || old.iter().any(|saved| !keys.iter().any(|key| key.id == saved.id))
+        {
+            return command_error("返回的 API Key 列表不完整，已保留本机记录，请手动刷新");
+        }
+    }
     if let Err(error) = persist_current_keys(&operation, &session, &keys) {
         return command_error(format!("无法更新 Z8 安全凭据：{error}"));
     }

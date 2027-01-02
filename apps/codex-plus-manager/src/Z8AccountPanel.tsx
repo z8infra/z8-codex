@@ -292,6 +292,7 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
   const [selectedKey, setSelectedKey] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [accountLoading, setAccountLoading] = useState(true);
+  const [vaultIssue, setVaultIssue] = useState<{ status: string; message: string } | null>(null);
   const [notice, setNotice] = useState("");
   const authFeedbackRef = useRef<HTMLDivElement>(null);
   const [providerCheck, setProviderCheck] = useState<ProviderCheck | null>(null);
@@ -555,15 +556,20 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
     }
   };
 
-  const loadAccount = async () => {
+  const loadAccount = async (explicit = false) => {
     setAccountLoading(true);
     try {
-      const result = await run<AccountCommandResult<AccountPayload>>("z8_account_status");
+      const result = await run<AccountCommandResult<AccountPayload>>(explicit ? "z8_unlock_account" : "z8_account_status");
       if (!result) return;
+      if (["keychain_migration", "keychain_locked", "vault_error"].includes(result.status)) {
+        setVaultIssue(result);
+        return;
+      }
       if (!isSuccessfulAccountCommand(result)) {
         setNotice(accountFailureMessage(result.message, account.authenticated));
         return;
       }
+      setVaultIssue(null);
       const next = commitAccount(result);
       if (result.email) setEmail(result.email);
       setPendingTwoFactor(next.pendingTwoFactor === true);
@@ -990,14 +996,25 @@ export function Z8AccountPanel({ onLaunch, onReset, onAuthenticated, onClose }: 
         {authModal ? <CardHeader className="panel-head z8-auth-modal-header">
           <div className="z8-auth-title-group">
             <span className="z8-auth-eyebrow">Z8 账户</span>
-            <CardTitle id={authTitleId}>{accountLoading ? "正在读取 Z8 账户" : pendingTwoFactor ? "验证 Z8 账户" : registerMode ? "创建 Z8 账户" : "登录 Z8 账户"}</CardTitle>
+            <CardTitle id={authTitleId}>{accountLoading ? "正在读取 Z8 账户" : vaultIssue ? (vaultIssue.status === "keychain_migration" ? "迁移已保存的账户" : "恢复已保存的账户") : pendingTwoFactor ? "验证 Z8 账户" : registerMode ? "创建 Z8 账户" : "登录 Z8 账户"}</CardTitle>
           </div>
           <div className="z8-auth-header-actions">
             {onClose ? <Button type="button" variant="outline" size="icon" className="z8-auth-close" onClick={onClose} aria-label="关闭账户登录"><X aria-hidden="true" /></Button> : null}
           </div>
         </CardHeader> : null}
         <CardContent className={`z8-account-content${authModal ? " z8-auth-modal-content" : ""}`}>
-          {accountLoading ? <p className="field-hint" role="status">正在读取账户状态，请稍候。</p> : !account.authenticated ? (
+          {accountLoading ? <p className="field-hint" role="status">正在读取账户状态，请稍候。</p> : vaultIssue ? (
+            <div className="z8-account-form z8-auth-form">
+              <p role="alert">{vaultIssue.message}</p>
+              {vaultIssue.status !== "vault_error" ? <>
+                <p className="field-hint">请先确认弹窗来自“Z8 Codex 管理工具”，再在系统弹窗中输入 Mac 登录钥匙串密码，点“允许”。</p>
+                <p className="field-hint">首次迁移时，macOS 可能逐条询问旧账户和各个 API Key 的权限。点“拒绝”可暂停，稍后再试。请勿删除旧钥匙串条目。</p>
+              </> : null}
+              <Button type="button" disabled={busy !== null} onClick={() => void loadAccount(true)}>
+                {vaultIssue.status === "keychain_migration" ? "开始迁移" : "重新读取账户"}
+              </Button>
+            </div>
+          ) : !account.authenticated ? (
             <Z8SubmitForm className="z8-account-form z8-auth-form" ready={authSubmitReady} onAction={() => void (pendingTwoFactor ? handleTwoFactor() : handleAuth())}>
               {authSettingsError ? <div className="z8-auth-status" role="alert"><span>{authSettingsError}</span><Button type="button" variant="secondary" disabled={busy !== null} onClick={() => void loadAuthSettings()}>重试</Button></div> : null}
               {authSettingsLoading ? <p className="z8-auth-status" role="status">正在读取账户安全设置，请稍候。</p> : null}

@@ -1247,6 +1247,19 @@ fn spawn_silent_launcher(request: &LaunchRequest) -> anyhow::Result<()> {
     args.push(request.debug_port.to_string());
     args.push("--helper-port".to_string());
     args.push(request.helper_port.to_string());
+    #[cfg(target_os = "macos")]
+    {
+        // Direct spawn preserves the OS parent identity. Do not forward any
+        // credentials, tokens or bypass switches to the launcher.
+        crate::z8_commands::ensure_z8_provider_applied_for_launch()?;
+        let path = codex_plus_core::install::companion_binary_path(SILENT_BINARY);
+        let mut child = std::process::Command::new(path).args(&args).spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     codex_plus_core::install::spawn_companion(SILENT_BINARY, &args).map(|_| ())
 }
 
