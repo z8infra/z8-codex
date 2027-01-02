@@ -305,6 +305,10 @@ pub(crate) fn is_macos_codex_bundle_identifier(identifier: &str) -> bool {
     )
 }
 
+pub(crate) fn is_macos_codex_main_executable(name: &str) -> bool {
+    matches!(name, "Codex" | "Codex Dev" | "ChatGPT" | "ChatGPT Dev")
+}
+
 fn macos_metadata(app: &Path) -> Option<plist::Dictionary> {
     let file = app.join("Contents/Info.plist");
     let metadata = file.metadata().ok()?;
@@ -320,7 +324,7 @@ fn macos_host_rank(app: &Path) -> Option<(bool, bool, Vec<u32>, bool)> {
     let id = info.get("CFBundleIdentifier")?.as_string()?;
     let name = info.get("CFBundleExecutable")?.as_string()?;
     if !is_macos_codex_bundle_identifier(id)
-        || !matches!(name, "Codex" | "Codex Dev" | "ChatGPT" | "ChatGPT Dev")
+        || !is_macos_codex_main_executable(name)
         || !app.join("Contents/MacOS").join(name).is_file()
     {
         return None;

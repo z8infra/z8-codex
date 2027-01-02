@@ -45,7 +45,7 @@ jobs:
           shutil.copy2(paths[0], 'probe/z8-native-tests')
           PY
           codesign --force --sign - probe/z8-native-tests
-          probe/z8-native-tests z8_secure_store::mac_vault::tests --test-threads=1
+          probe/z8-native-tests z8_secure_store::mac_vault::tests watcher::macos_identity_compat_tests:: watcher::process_identity_tests::macos_codex_process_scan app_paths:: official_accounts:: --test-threads=1
           (cd probe && shasum -a 256 z8-native-tests > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
