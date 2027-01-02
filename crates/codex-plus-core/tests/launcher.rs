@@ -34,11 +34,37 @@ fn browser_identity_change_requires_two_distinct_observations() {
     assert!(browser_identity_changed(Some("browser-a"), "browser-b"));
 }
 
+fn windows_host(app: &Path, exe: &str) {
+    std::fs::create_dir_all(app.join("resources")).unwrap();
+    std::fs::write(app.join(exe), "").unwrap();
+    std::fs::write(app.join("resources/app.asar"), "").unwrap();
+    std::fs::write(app.join("resources/codex.exe"), "").unwrap();
+}
+
+fn mac_host(app: &Path, id: &str, exe: &str, version: &str) {
+    let contents = app.join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let mut info = plist::Dictionary::new();
+    info.insert("CFBundleIdentifier".into(), id.into());
+    info.insert("CFBundleExecutable".into(), exe.into());
+    info.insert("CFBundleShortVersionString".into(), version.into());
+    plist::Value::Dictionary(info)
+        .to_file_binary(contents.join("Info.plist"))
+        .unwrap();
+    std::fs::write(contents.join("MacOS").join(exe), "").unwrap();
+}
+
 #[test]
 fn app_paths_find_latest_windows_package_prefers_highest_version_app_dir() {
     let temp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(temp.path().join("OpenAI.Codex_1.2.3.0_x64__abc/app")).unwrap();
-    std::fs::create_dir_all(temp.path().join("OpenAI.Codex_26.429.8261.0_x64__abc/app")).unwrap();
+    windows_host(
+        &temp.path().join("OpenAI.Codex_1.2.3.0_x64__abc/app"),
+        "Codex.exe",
+    );
+    windows_host(
+        &temp.path().join("OpenAI.Codex_26.429.8261.0_x64__abc/app"),
+        "Codex.exe",
+    );
     std::fs::create_dir_all(temp.path().join("OpenAI.Codex_not-a-version_x64__abc")).unwrap();
 
     let latest = find_latest_codex_app_dir(temp.path()).unwrap();
@@ -52,17 +78,22 @@ fn app_paths_find_latest_windows_package_prefers_highest_version_app_dir() {
 #[test]
 fn app_paths_find_latest_windows_package_accepts_chatgpt_desktop_migration() {
     let temp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(temp.path().join("OpenAI.Codex_26.707.3748.0_x64__abc/app")).unwrap();
-    std::fs::create_dir_all(
-        temp.path()
+    windows_host(
+        &temp.path().join("OpenAI.Codex_26.707.3748.0_x64__abc/app"),
+        "Codex.exe",
+    );
+    windows_host(
+        &temp
+            .path()
             .join("OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app"),
-    )
-    .unwrap();
-    std::fs::create_dir_all(
-        temp.path()
+        "ChatGPT.exe",
+    );
+    windows_host(
+        &temp
+            .path()
             .join("OpenAI.ChatGPT-Desktop_2026.514.421.0_neutral_~_abc/app"),
-    )
-    .unwrap();
+        "ChatGPT.exe",
+    );
 
     let latest = find_latest_codex_app_dir(temp.path()).unwrap();
 
@@ -85,11 +116,12 @@ fn app_paths_find_latest_windows_package_accepts_chatgpt_desktop_migration() {
 #[test]
 fn app_paths_find_latest_windows_package_detects_beta_package() {
     let temp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(
-        temp.path()
+    windows_host(
+        &temp
+            .path()
             .join("OpenAI.CodexBeta_26.527.7698.0_x64__2p2nqsd0c76g0/app"),
-    )
-    .unwrap();
+        "Codex.exe",
+    );
 
     let latest = find_latest_codex_app_dir(temp.path()).unwrap();
 
@@ -119,8 +151,11 @@ fn app_paths_find_latest_windows_package_returns_package_when_app_dir_missing() 
 fn app_paths_find_latest_windows_package_checks_roots_before_fallback() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("WindowsApps");
-    std::fs::create_dir_all(root.join("OpenAI.Codex_1.0.0.0_x64__abc/app")).unwrap();
-    std::fs::create_dir_all(root.join("OpenAI.Codex_26.513.3673.0_x64__abc/app")).unwrap();
+    windows_host(&root.join("OpenAI.Codex_1.0.0.0_x64__abc/app"), "Codex.exe");
+    windows_host(
+        &root.join("OpenAI.Codex_26.513.3673.0_x64__abc/app"),
+        "Codex.exe",
+    );
 
     let latest = find_latest_codex_app_dir_from_roots(&[root]).unwrap();
 
@@ -135,7 +170,7 @@ fn app_paths_keep_explicit_store_path_override_without_re_resolving() {
         .path()
         .join("OpenAI.Codex_26.707.3748.0_x64__abc")
         .join("app");
-    std::fs::create_dir_all(&explicit).unwrap();
+    windows_host(&explicit, "Codex.exe");
 
     let resolved = resolve_codex_app_dir_with_saved(Some(&explicit), None);
 
@@ -147,9 +182,14 @@ fn app_paths_find_latest_windows_package_accepts_chatgpt_migration_across_roots(
     let temp = tempfile::tempdir().unwrap();
     let root_a = temp.path().join("WindowsAppsA");
     let root_b = temp.path().join("WindowsAppsB");
-    std::fs::create_dir_all(root_a.join("OpenAI.Codex_26.999.0.0_x64__abc/app")).unwrap();
-    std::fs::create_dir_all(root_b.join("OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app"))
-        .unwrap();
+    windows_host(
+        &root_a.join("OpenAI.Codex_26.999.0.0_x64__abc/app"),
+        "Codex.exe",
+    );
+    windows_host(
+        &root_b.join("OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app"),
+        "ChatGPT.exe",
+    );
 
     let latest = find_latest_codex_app_dir_from_roots(&[root_a, root_b]).unwrap();
 
@@ -275,8 +315,8 @@ fn app_paths_find_macos_codex_app_prefers_first_search_root_and_known_names() {
     let user_root = temp.path().join("Users/me/Applications");
     let system_app = system_root.join("OpenAI Codex.app");
     let user_app = user_root.join("Codex.app");
-    std::fs::create_dir_all(&system_app).unwrap();
-    std::fs::create_dir_all(&user_app).unwrap();
+    mac_host(&system_app, "com.openai.codex", "Codex", "1.0");
+    mac_host(&user_app, "com.openai.codex", "Codex", "1.0");
 
     assert_eq!(
         find_macos_codex_app(&[system_root, user_root]).unwrap(),
@@ -285,33 +325,78 @@ fn app_paths_find_macos_codex_app_prefers_first_search_root_and_known_names() {
 }
 
 #[test]
-fn app_paths_prefers_codex_app_over_chatgpt_app() {
+fn app_paths_prefers_unified_host_but_respects_valid_explicit_legacy_selection() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Applications");
     let codex = root.join("Codex.app");
-    let chatgpt = root.join("ChatGPT.app");
-    std::fs::create_dir_all(&codex).unwrap();
-    std::fs::create_dir_all(&chatgpt).unwrap();
-
+    let chatgpt = root.join("ChatGPT 2.app");
+    mac_host(&codex, "com.openai.codex", "Codex", "26.4");
+    mac_host(&chatgpt, "com.openai.codex", "ChatGPT", "26.9");
+    assert_eq!(find_macos_codex_app(&[root]).as_ref(), Some(&chatgpt));
     assert_eq!(
-        find_macos_codex_app(&[root]).as_deref(),
-        Some(codex.as_path())
+        resolve_codex_app_dir_with_saved(Some(&codex), None).as_ref(),
+        Some(&codex)
+    );
+    assert_eq!(codex_app_version(&chatgpt).as_deref(), Some("26.9"));
+    assert_eq!(
+        build_codex_executable(&chatgpt),
+        chatgpt.join("Contents/MacOS/ChatGPT")
     );
 }
 
 #[test]
-fn app_paths_preserves_legacy_macos_candidates_before_chatgpt_app() {
+fn app_paths_rejects_classic_missing_binary_and_arbitrary_apps() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Applications");
-    let legacy = root.join("OpenAI Codex.app");
-    let chatgpt = root.join("ChatGPT.app");
-    std::fs::create_dir_all(&legacy).unwrap();
-    std::fs::create_dir_all(&chatgpt).unwrap();
+    let classic = root.join("ChatGPT.app");
+    let fake = root.join("Codex.app");
+    let broken = root.join("OpenAI Codex.app");
+    mac_host(&classic, "com.openai.chat", "ChatGPT", "99");
+    mac_host(&fake, "com.openai.codexextension", "Codex", "99");
+    mac_host(&broken, "com.openai.codex", "Codex", "99");
+    std::fs::remove_file(broken.join("Contents/MacOS/Codex")).unwrap();
+    for app in [&classic, &fake, &broken] {
+        assert!(normalize_codex_app_path(app).is_none());
+    }
+    assert!(find_macos_codex_app(std::slice::from_ref(&root)).is_none());
+    let renamed = root.join("开发工具.app");
+    mac_host(&renamed, "com.openai.codex", "ChatGPT", "26.11");
+    assert_eq!(find_macos_codex_app(&[root]), Some(renamed));
+}
 
+#[test]
+fn app_paths_classic_store_and_cli_do_not_mask_a_valid_windows_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let classic = temp
+        .path()
+        .join("OpenAI.ChatGPT-Desktop_1.2.3.0_x64__abc/app");
+    let cli = temp.path().join("OpenAI/Codex/bin");
+    for (path, name) in [(&classic, "ChatGPT.exe"), (&cli, "codex.exe")] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join(name), "").unwrap();
+        assert!(normalize_codex_app_path(&path.join(name)).is_none());
+    }
+    let portable = temp.path().join("ChatGPT");
+    std::fs::create_dir_all(portable.join("resources")).unwrap();
+    std::fs::write(portable.join("ChatGPT.exe"), "").unwrap();
+    std::fs::write(portable.join("resources/app.asar"), "").unwrap();
+    assert!(normalize_codex_app_path(&portable).is_none());
+    let unified = temp
+        .path()
+        .join("OpenAI.Codex_26.1218.20922.0_x64__abc/app");
+    windows_host(&unified, "ChatGPT.exe");
     assert_eq!(
-        find_macos_codex_app(&[root]).as_deref(),
-        Some(legacy.as_path())
+        find_latest_codex_app_dir(temp.path()).as_ref(),
+        Some(&unified)
     );
+    assert_eq!(
+        normalize_codex_app_path(&unified.join("ChatGPT.exe")).as_ref(),
+        Some(&unified)
+    );
+    assert!(normalize_codex_app_path(&unified.join("resources/codex.exe")).is_none());
+    assert!(normalize_codex_app_path(&unified.join("resources/app.asar")).is_none());
+    windows_host(&portable, "ChatGPT.exe");
+    assert_eq!(normalize_codex_app_path(&portable), Some(portable));
 }
 
 #[test]
@@ -392,7 +477,7 @@ fn app_paths_normalizes_executable_and_package_paths() {
     let portable = temp.path().join("CodexPortable");
     let app = portable.join("app");
     std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(app.join("Codex.exe"), "").unwrap();
+    windows_host(&app, "Codex.exe");
 
     assert_eq!(
         normalize_codex_app_path(&app.join("Codex.exe")).as_deref(),
@@ -440,7 +525,7 @@ fn app_paths_normalizes_chatgpt_desktop_executable_and_builds_it() {
 fn app_paths_saved_path_is_used_when_no_explicit_path_is_provided() {
     let temp = tempfile::tempdir().unwrap();
     let app = temp.path().join("Codex.app");
-    std::fs::create_dir_all(&app).unwrap();
+    mac_host(&app, "com.openai.codex", "Codex", "1");
 
     assert_eq!(
         resolve_codex_app_dir_with_saved(None, Some(&app.to_string_lossy())).as_deref(),
@@ -454,7 +539,7 @@ fn app_paths_distinguish_a_prefixed_parent_from_a_portable_manager() {
     let parent = temp.path().join("z8-codex-开发目录");
     let desktop = parent.join("OpenAI").join("app");
     std::fs::create_dir_all(&desktop).unwrap();
-    std::fs::write(desktop.join("Codex.exe"), "").unwrap();
+    windows_host(&desktop, "Codex.exe");
     assert_eq!(normalize_codex_app_path(&desktop).as_ref(), Some(&desktop));
     std::fs::write(parent.join("z8-codex-manager.exe"), "").unwrap();
     assert_eq!(normalize_codex_app_path(&desktop), None);
@@ -517,7 +602,7 @@ fn app_paths_invalid_saved_path_falls_back_instead_of_sticking() {
     // （通过显式 app_dir 验证回退链之外的合法路径仍可用）
     let standalone = temp.path().join("OpenAI").join("Codex").join("bin");
     std::fs::create_dir_all(&standalone).unwrap();
-    std::fs::write(standalone.join("codex.exe"), "").unwrap();
+    windows_host(&standalone, "codex.exe");
 
     assert_eq!(normalize_codex_app_path(&junk), None);
     assert_eq!(

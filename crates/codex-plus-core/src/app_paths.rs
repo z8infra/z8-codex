@@ -94,7 +94,7 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         // 注册信息是 Store 当前状态的权威来源；查询失败时再退回目录扫描。
-        if let Ok(Some(appx)) = find_latest_codex_app_dir_from_appx_package() {
+        if let Ok(Some(appx)) = find_latest_codex_app_dir_from_appx_package(None) {
             return Some(appx);
         }
         windows_app_package_roots()
@@ -120,12 +120,34 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
 
 }
 #[cfg(windows)]
-fn find_latest_codex_app_dir_from_appx_package() -> anyhow::Result<Option<PathBuf>> {
-    Ok(registered_windows_packages()?
+fn find_latest_codex_app_dir_from_appx_package(
+    saved: Option<&Path>,
+) -> anyhow::Result<Option<PathBuf>> {
+    Ok(select_registered_host(registered_windows_packages()?, saved))
+}
+
+#[cfg(windows)]
+fn select_registered_host(
+    packages: Vec<RegisteredWindowsPackage>,
+    saved: Option<&Path>,
+) -> Option<PathBuf> {
+    // A valid explicit preference is scoped to a single package family.
+    // Do not switch between Codex, Beta and ChatGPT on each recheck.
+    let family = |name: &str| {
+        codex_package_parts(name)
+            .map(|(spec, _, publisher)| (spec.identity, publisher.to_ascii_lowercase()))
+    };
+    let preferred = saved
+        .and_then(package_name_from_app_dir)
+        .and_then(|name| family(&name));
+    packages
         .into_iter()
-        .filter(|package| is_supported_windows_app_package_name(&package.full_name))
+        .filter(|package| {
+            family(&package.full_name)
+                .is_some_and(|candidate| preferred.as_ref().is_none_or(|p| p == &candidate))
+        })
         .filter_map(|package| normalize_codex_app_path(&package.install_location))
-        .max_by(compare_app_dir_candidates))
+        .max_by(compare_app_dir_candidates)
 }
 
 #[cfg(windows)]
@@ -276,15 +298,85 @@ pub fn user_data_candidates_from(local: Option<&Path>, roaming: Option<&Path>) -
     candidates
 }
 
+pub(crate) fn is_macos_codex_bundle_identifier(identifier: &str) -> bool {
+    matches!(
+        identifier,
+        "com.openai.codex" | "com.openai.codex.dev" | "com.openai.codex.beta"
+    )
+}
+
+fn macos_metadata(app: &Path) -> Option<plist::Dictionary> {
+    let file = app.join("Contents/Info.plist");
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    // Both XML and binary Info.plist are used by desktop bundles.
+    plist::Value::from_file(file).ok()?.into_dictionary()
+}
+
+fn macos_host_rank(app: &Path) -> Option<(bool, bool, Vec<u32>, bool)> {
+    let info = macos_metadata(app)?;
+    let id = info.get("CFBundleIdentifier")?.as_string()?;
+    let name = info.get("CFBundleExecutable")?.as_string()?;
+    if !is_macos_codex_bundle_identifier(id)
+        || !matches!(name, "Codex" | "Codex Dev" | "ChatGPT" | "ChatGPT Dev")
+        || !app.join("Contents/MacOS").join(name).is_file()
+    {
+        return None;
+    }
+    let version = info
+        .get("CFBundleShortVersionString")
+        .or_else(|| info.get("CFBundleVersion"))
+        .and_then(plist::Value::as_string)
+        .unwrap_or_default()
+        .split('.')
+        .map_while(|n| n.parse::<u32>().ok())
+        .collect();
+    Some((
+        id == "com.openai.codex",
+        name.starts_with("ChatGPT"),
+        version,
+        find_bundled_codex_cli(app).is_some(),
+    ))
+}
+
 pub fn find_macos_codex_app(search_roots: &[PathBuf]) -> Option<PathBuf> {
+    // Keep search shallow. A renamed bundle is identified by its metadata,
+    // never by a substring of the filename. Earlier roots win equal scores.
+    let mut best = None;
     for root in search_roots {
-        for candidate in macos_app_candidates(root) {
-            if candidate.is_dir() {
-                return Some(candidate);
+        let mut candidates = if root.extension() == Some(OsStr::new("app")) {
+            vec![root.clone()]
+        } else {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                continue;
+            };
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| p.extension() == Some(OsStr::new("app")))
+                .collect()
+        };
+        candidates.sort_by_key(|path| {
+            (
+                path.file_name() != Some(OsStr::new("ChatGPT.app")),
+                path.clone(),
+            )
+        });
+        for candidate in candidates {
+            if is_codex_plus_plus_path(&candidate) {
+                continue;
+            }
+            let Some(rank) = macos_host_rank(&candidate) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(current, _)| rank > *current) {
+                best = Some((rank, candidate));
             }
         }
     }
-    None
+    best.map(|(_, app)| app)
 }
 
 pub fn find_macos_codex_app_default() -> Option<PathBuf> {
@@ -379,31 +471,32 @@ pub fn resolve_codex_app_dir(app_dir: Option<&Path>) -> Option<PathBuf> {
     find_latest_codex_app_dir_default().or_else(|| find_standalone_codex_app_dir())
 }
 
-/// Search for standalone Codex installations (non-MS Store).
-///
-/// Common paths:
-/// - %LOCALAPPDATA%\OpenAI\Codex\bin\  (standalone installer)
-/// - %LOCALAPPDATA%\OpenAI\Codex\      (user data root)
-/// - %LOCALAPPDATA%\Programs\OpenAI\Codex\ (alternative)
+/// Portable/standalone installs are outside the Microsoft Store catalog.
+/// Check the normal per-user and machine locations, not the entire disk.
 pub fn find_standalone_codex_app_dir() -> Option<PathBuf> {
-    let local_appdata = std::env::var_os("LOCALAPPDATA")?;
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let mut roots = Vec::new();
+    if let Some(local) = local {
+        roots.extend([local.join("Programs"), local]);
+    }
+    roots.extend(
+        ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from),
+    );
+    standalone_in_roots(&roots)
+}
 
-    let candidates: &[PathBuf] = &[
-        PathBuf::from(&local_appdata)
-            .join("OpenAI")
-            .join("Codex")
-            .join("bin"),
-        PathBuf::from(&local_appdata).join("OpenAI").join("Codex"),
-        PathBuf::from(&local_appdata)
-            .join("Programs")
-            .join("OpenAI")
-            .join("Codex"),
-    ];
-
-    for candidate in candidates {
-        if let Some(path) = normalize_codex_app_path(candidate) {
-            if build_codex_executable(&path).exists() {
-                return Some(path);
+fn standalone_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    for name in ["ChatGPT", "Codex"] {
+        for root in roots {
+            for base in [root.join("OpenAI").join(name), root.join(name)] {
+                for dir in [base.join("current"), base.clone(), base.join("bin")] {
+                    if let Some(path) = normalize_codex_app_path(&dir) {
+                        return Some(path);
+                    }
+                }
             }
         }
     }
@@ -426,12 +519,9 @@ pub fn resolve_codex_app_dir_with_saved(
         if let Some(path) = normalize_codex_app_path(Path::new(saved)) {
             #[cfg(windows)]
             if is_codex_store_package_dir(&path) {
-                // Store 更新会生成新的版本目录；注册查询成功时选择当前最高版本，
-                // 查询失败则保留已保存路径，兼容离线或受限环境。
-                return Some(resolve_saved_store_path(
-                    path,
-                    find_latest_codex_app_dir_from_appx_package(),
-                ));
+                // Only look for updates in the selected Store family.
+                let current = find_latest_codex_app_dir_from_appx_package(Some(&path));
+                return Some(resolve_saved_store_path(path, current));
             }
             return Some(path);
         }
@@ -450,6 +540,17 @@ fn resolve_saved_store_path(
     }
 }
 
+/// Use the same confirmation rule in the Manager and the desktop shortcut.
+pub fn saved_host_changed(saved: Option<&str>, detected: Option<&Path>) -> bool {
+    saved
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|path| {
+            let old = normalize_codex_app_path(Path::new(path));
+            old.is_none() || old.as_deref() != detected
+        })
+}
+
 pub fn normalize_codex_app_path(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
@@ -465,36 +566,63 @@ pub fn normalize_codex_app_path(path: &Path) -> Option<PathBuf> {
     }
 
     if path.extension() == Some(OsStr::new("app")) {
-        return Some(path.to_path_buf());
+        return macos_host_rank(path).map(|_| path.to_path_buf());
+    }
+
+    // Do not treat a binary inside any .app, or the embedded CLI, as a
+    // separate standalone host when a user selects the wrong folder.
+    if path
+        .ancestors()
+        .any(|dir| dir.extension() == Some(OsStr::new("app")))
+    {
+        return None;
     }
 
     if path.is_file() {
         // 任意普通文件或可执行文件自身不再视为应用根；仅当父目录已是合法 Codex 目录时取父路径
         let parent = path.parent()?;
+        let name = path.file_name()?.to_str()?;
+        if !is_supported_app_executable_name(name) {
+            return None;
+        }
         return normalize_codex_app_path(parent);
     }
 
-    if executable_in_dir(path).is_some() {
-        return Some(path.to_path_buf());
+    if let Some(spec) = package_spec_from_path(path) {
+        return package_entry_dir(path, spec);
     }
 
-    let nested_app = path.join("app");
-    if nested_app.is_dir() {
-        if executable_in_dir(&nested_app).is_some() {
-            return Some(nested_app);
-        }
-        // WindowsApps 常因 ACL 无法枚举 exe；只要包名像 OpenAI.Codex_* 仍接受 app\
-        if is_codex_store_package_dir(path) {
-            return Some(nested_app);
-        }
-    }
+    [path.to_path_buf(), path.join("app")]
+        .into_iter()
+        .find(|dir| standalone_desktop(dir))
+}
 
-    // 接受 Store 包目录本身（含 …\OpenAI.Codex_*\app）
-    if path.is_dir() && is_codex_store_package_dir(path) {
-        return Some(path.to_path_buf());
-    }
+pub(crate) fn has_codex_component(dir: &Path) -> bool {
+    find_bundled_codex_cli(dir).is_some()
+        || dir.join("resources/codex-code-mode-host.exe").is_file()
+}
 
-    None
+fn standalone_desktop(dir: &Path) -> bool {
+    if dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
+    {
+        return false;
+    }
+    let Some(exe) = executable_in_dir(dir) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    if exe.extension().is_none() {
+        return true;
+    }
+    // A bare CLI, the old ChatGPT Classic client, and the desktop host can
+    // have the same executable name. Require actual desktop resources.
+    let desktop = dir.join("resources/app.asar").is_file() || dir.join("resources.pak").is_file();
+    let codex = exe
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("Codex.exe"));
+    desktop && (codex || has_codex_component(dir))
 }
 
 /// Codex++ 管理控制台/安装根，绝不能当作 OpenAI Codex 桌面应用。
@@ -728,21 +856,10 @@ fn macos_app_version(app_dir: &Path) -> Option<String> {
         .or_else(|| macos_app_plist_value(app_dir, "CFBundleVersion"))
 }
 
-fn macos_app_plist_value(app_dir: &Path, key: &str) -> Option<String> {
-    let plist = std::fs::read_to_string(app_dir.join("Contents").join("Info.plist")).ok()?;
-    plist_string_value(&plist, key)
-}
-
-fn plist_string_value(plist: &str, key: &str) -> Option<String> {
-    let (_, after_key) = plist.split_once(&format!("<key>{key}</key>"))?;
-    let (_, after_string_open) = after_key.split_once("<string>")?;
-    let (value, _) = after_string_open.split_once("</string>")?;
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+pub(crate) fn macos_app_plist_value(app_dir: &Path, key: &str) -> Option<String> {
+    let info = macos_metadata(app_dir)?;
+    let value = info.get(key)?.as_string()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn append_user_data_variants(candidates: &mut Vec<PathBuf>, base: &Path) {
@@ -752,21 +869,6 @@ fn append_user_data_variants(candidates: &mut Vec<PathBuf>, base: &Path) {
     candidates.push(base.join("OpenAI").join("Codex"));
     candidates.push(base.join("OpenAI.Codex"));
     candidates.push(base.join("Codex"));
-}
-
-fn macos_app_candidates(root: &Path) -> Vec<PathBuf> {
-    if root.extension() == Some(OsStr::new("app")) {
-        return vec![root.to_path_buf()];
-    }
-    [
-        "Codex.app",
-        "OpenAI Codex.app",
-        "OpenAI.Codex.app",
-        "ChatGPT.app",
-    ]
-    .into_iter()
-    .map(|name| root.join(name))
-    .collect()
 }
 
 fn version_tuple(path: &Path) -> Option<Vec<u32>> {
@@ -824,13 +926,26 @@ fn app_dir_sort_key(app_dir: &Path) -> Option<(u8, Vec<u32>)> {
 }
 
 fn package_entry_dir(package_dir: &Path, spec: AppPackageSpec) -> Option<PathBuf> {
-    let app = package_dir.join("app");
-    if app.is_dir() {
-        return Some(app);
-    }
-    for name in spec.executable_names {
-        if package_dir.join(name).is_file() {
-            return Some(package_dir.to_path_buf());
+    // OpenAI.ChatGPT-Desktop is ambiguous. A Classic-only package cannot
+    // satisfy the host gate even if the user selects its executable by hand.
+    let ambiguous = spec.identity == "OpenAI.ChatGPT-Desktop";
+    for dir in [package_dir.join("app"), package_dir.to_path_buf()] {
+        if !dir.is_dir() {
+            continue;
+        }
+        if executable_in_dir(&dir).is_some() {
+            if !ambiguous || has_codex_component(&dir) {
+                return Some(dir);
+            }
+        } else if !ambiguous
+            && spec.executable_names.iter().any(|name| {
+                dir.join(name)
+                    .metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            })
+        {
+            // WindowsApps may allow package activation but deny file reads.
+            return Some(dir);
         }
     }
     None
@@ -879,10 +994,8 @@ fn codex_package_parts(package_name: &str) -> Option<(AppPackageSpec, &str, &str
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    if value.len() < prefix.len() {
-        return None;
-    }
-    let (head, rest) = value.split_at(prefix.len());
+    // A localized directory name need not have a UTF-8 boundary at this offset.
+    let (head, rest) = value.split_at_checked(prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
@@ -890,6 +1003,43 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 mod tests {
     use super::resolve_saved_store_path;
     use std::path::PathBuf;
+
+    #[test]
+    fn valid_store_choice_survives_another_family_being_installed() {
+        use super::{RegisteredWindowsPackage, select_registered_host};
+        let tmp = tempfile::tempdir().unwrap();
+        let install = |name: &str| {
+            let install_location = tmp.path().join(name);
+            let app = install_location.join("app");
+            std::fs::create_dir_all(app.join("resources")).unwrap();
+            std::fs::write(app.join("ChatGPT.exe"), "").unwrap();
+            std::fs::write(app.join("resources/codex.exe"), "").unwrap();
+            RegisteredWindowsPackage {
+                full_name: name.to_owned(),
+                install_location,
+            }
+        };
+        let old = install("OpenAI.Codex_26.1.0.0_x64__abc").install_location.join("app");
+        let update = install("OpenAI.Codex_26.2.0.0_x64__abc");
+        let other = install("OpenAI.ChatGPT-Desktop_26.3.0.0_x64__abc");
+        let new_app = update.install_location.join("app");
+        let packages = vec![update, other.clone()];
+        assert_eq!(
+            select_registered_host(packages.clone(), None),
+            Some(other.install_location.join("app"))
+        );
+        assert_eq!(
+            select_registered_host(packages.clone(), Some(&old)),
+            Some(new_app.clone())
+        );
+        assert_eq!(
+            select_registered_host(packages, Some(&new_app)),
+            Some(new_app.clone())
+        );
+        let unrelated = install("OpenAI.Codex_26.4.0.0_x64__other");
+        let current = select_registered_host(vec![other, unrelated], Some(&old));
+        assert_eq!(resolve_saved_store_path(old.clone(), Ok(current)), old);
+    }
 
     #[test]
     fn saved_store_path_prefers_current_registered_package() {
@@ -909,5 +1059,40 @@ mod tests {
             resolve_saved_store_path(saved.clone(), Err(anyhow::anyhow!("query failed"))),
             saved
         );
+    }
+}
+
+#[cfg(test)]
+mod desktop_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_finds_renamed_install_but_not_a_bare_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = [tmp.path().to_path_buf()];
+        let cli = tmp.path().join("OpenAI/Codex/bin");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::write(cli.join("codex.exe"), "").unwrap();
+        assert!(standalone_in_roots(&roots).is_none());
+        let current = tmp.path().join("OpenAI/ChatGPT/current");
+        std::fs::create_dir_all(current.join("resources")).unwrap();
+        for file in ["ChatGPT.exe", "resources/codex.exe", "resources/app.asar"] {
+            std::fs::write(current.join(file), "").unwrap();
+        }
+        assert_eq!(standalone_in_roots(&roots), Some(current.clone()));
+        assert!(saved_host_changed(cli.to_str(), Some(&current)));
+        assert!(!saved_host_changed(current.to_str(), Some(&current)));
+        assert!(!saved_host_changed(None, Some(&current)));
+    }
+
+    #[test]
+    fn localized_portable_directory_does_not_require_a_package_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("原来安装的桌面应用");
+        std::fs::create_dir_all(app.join("resources")).unwrap();
+        std::fs::write(app.join("Codex.exe"), "").unwrap();
+        std::fs::write(app.join("resources/app.asar"), "").unwrap();
+        assert_eq!(normalize_codex_app_path(&app).as_ref(), Some(&app));
+        assert!(!saved_host_changed(app.to_str(), Some(&app)));
     }
 }

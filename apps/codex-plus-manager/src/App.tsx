@@ -1137,10 +1137,8 @@ export function App() {
       setSettingsForm(normalized);
       // 顶栏聚焦的工具以后端存的为准，避免刷新后跳回 codex。
       setActiveTool("codex");
-      setLaunchForm((current) => ({
-        ...current,
-        appPath: current.appPath || result.settings.codexAppPath || "",
-      }));
+      // The manual override is intentionally separate from the saved path.
+      // Otherwise a Store upgrade turns a stale preference into a forced path.
       if (!silent) showResultNotice(t("设置已加载"), result, { silentSuccess: true });
       return normalized;
     }
@@ -2604,15 +2602,34 @@ export function App() {
     window.localStorage.setItem("z8-codex-theme", theme);
   }, [theme]);
 
+  const pickHost = async (mode: "folder" | "file" = "file") => {
+    const selected = await open(mode === "folder"
+      ? { directory: true, multiple: false, title: t("选择应用目录") }
+      : {
+          directory: false, multiple: false,
+          title: isWindowsPlatform ? t("选择 ChatGPT.exe 或 Codex.exe") : t("选择新版 ChatGPT.app 或旧版 Codex.app"),
+          filters: [{ name: t("桌面应用"), extensions: isWindowsPlatform ? ["exe"] : ["app"] }],
+        });
+    return typeof selected === "string" ? selected.trim() || null : null;
+  };
+
+  const confirmHost = async (appPath: string) => {
+    const normalized = await invoke<string>("z8_confirm_host", { appPath });
+    setSettingsForm((current) => ({ ...current, codexAppPath: normalized }));
+    setSettings((current) => current && ({
+      ...current, settings: { ...current.settings, codexAppPath: normalized },
+    }));
+    setLaunchForm((current) => ({ ...current, appPath: "" }));
+    void refreshOverview(true);
+  };
+
   const saveCodexAppPath = async (appPath: string) => {
-    const next = { ...settingsForm, codexAppPath: appPath };
-    const result = await run(() => call<SettingsMutationResult>("save_settings", { settings: next }));
-    if (result && isSuccessStatus(result.status)) {
-      const normalized = (await applySettingsMutation(result, next)) ?? normalizeSettings(next);
-      setLaunchForm((current) => ({ ...current, appPath: normalized.codexAppPath }));
-      await refreshOverview(true);
+    try {
+      await confirmHost(appPath);
+      showNotice(t("Codex 应用路径"), t("应用路径已保存，之后启动会自动复用。"), "ok");
+    } catch (error) {
+      showNotice(t("Codex 应用路径"), t(String(error)), "failed");
     }
-    return result;
   };
 
   const actions = useMemo(
@@ -2634,30 +2651,11 @@ export function App() {
       resetSettings,
       resetImageOverlaySettings,
       chooseCodexAppPath: async (mode: "folder" | "file") => {
-        let selected: unknown;
         try {
-          selected = await open(
-            mode === "folder"
-              ? { directory: true, multiple: false, title: t("选择 Codex 应用目录") }
-              : {
-                  directory: false,
-                  multiple: false,
-                  title: t("选择 Codex.exe 或 Codex.app"),
-                  filters: [{ name: t("Codex 应用"), extensions: ["exe", "app"] }],
-                },
-          );
+          const path = await pickHost(mode);
+          if (path) await saveCodexAppPath(path);
         } catch (error) {
-          // Surface plugin failures (e.g. missing capability permission) so the
-          // buttons no longer appear unresponsive — see #345.
-          const message = error instanceof Error ? error.message : String(error);
-          showNotice(t("Codex 应用路径"), tf("打开选择器失败：{0}", [message]), "failed");
-          return;
-        }
-        if (typeof selected === "string" && selected.trim()) {
-          const result = await saveCodexAppPath(selected.trim());
-          if (result) {
-            showNotice(t("Codex 应用路径"), t("应用路径已保存，之后启动会自动复用。"), result.status);
-          }
+          showNotice(t("Codex 应用路径"), tf("打开选择器失败：{0}", [String(error)]), "failed");
         }
       },
       clearCodexAppPath: async () => {
@@ -2701,10 +2699,7 @@ export function App() {
           showNotice(t("Codex 应用路径"), t("请先填写或选择应用路径。"), "failed");
           return;
         }
-        const result = await saveCodexAppPath(appPath);
-        if (result) {
-          showNotice(t("Codex 应用路径"), t("应用路径已保存，之后启动会自动复用。"), result.status);
-        }
+        await saveCodexAppPath(appPath);
       },
       syncProvidersNow,
       refreshProviderSyncTargets,
@@ -2999,7 +2994,9 @@ export function App() {
         onInstall={() => void hostInstallFlow.install()}
         onContinue={() => void hostInstallFlow.install()}
         onCancel={() => void hostInstallFlow.cancel()}
-        onRecheck={() => void hostInstallFlow.check(true)}
+        onRecheck={() => void hostInstallFlow.recheck()}
+        onChoose={() => void hostInstallFlow.chooseHost(pickHost, confirmHost)}
+        onConfirm={(path) => void hostInstallFlow.chooseHost(async () => path, confirmHost)}
         onAccount={() => {
           hostInstallFlow.close();
           changeRoute("account");
@@ -4528,13 +4525,13 @@ function MaintenanceScreen({
           <Field label={t("保存的应用路径")}>
             <Input
               value={settings?.settings.codexAppPath ?? ""}
-              placeholder={t("选择 Codex.exe、Codex.app、app 目录或解包目录")}
+              placeholder={t("选择新版 ChatGPT 或旧版 Codex 的应用或安装目录")}
               readOnly
             />
           </Field>
           <Toolbar>
             <Button onClick={() => void actions.chooseCodexAppPath("folder")}>{t("选择应用目录")}</Button>
-            <Button variant="secondary" onClick={() => void actions.chooseCodexAppPath("file")}>{t("选择 Codex.exe")}</Button>
+            <Button variant="secondary" onClick={() => void actions.chooseCodexAppPath("file")}>{t("选择桌面应用")}</Button>
             <Button variant="secondary" onClick={() => void actions.clearCodexAppPath()}>{t("清除保存路径")}</Button>
           </Toolbar>
         </CardContent>

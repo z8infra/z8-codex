@@ -496,7 +496,9 @@ fn should_open_z8_manager_for_missing_host(options: &LaunchOptions) -> bool {
 }
 
 fn host_available_for_launch(explicit: Option<&Path>, saved: Option<&str>) -> bool {
-    codex_plus_core::app_paths::resolve_codex_app_dir_with_saved(explicit, saved).is_some()
+    use codex_plus_core::app_paths::{resolve_codex_app_dir_with_saved, saved_host_changed};
+    let detected = resolve_codex_app_dir_with_saved(explicit, saved);
+    detected.is_some() && (explicit.is_some() || !saved_host_changed(saved, detected.as_deref()))
 }
 
 fn open_manager_for_missing_host() -> anyhow::Result<()> {
@@ -1480,6 +1482,7 @@ mod tests {
         // An explicit but invalid host path cannot be replaced silently by an
         // unrelated installed copy; the Manager can explain the recovery.
         assert!(!host_available_for_launch(Some(Path::new("")), None));
+        assert!(!host_available_for_launch(None, Some("missing-previous-desktop/Old.app")));
         let source = include_str!("main.rs");
         let host_check = source
             .find("should_open_z8_manager_for_missing_host(&options)")

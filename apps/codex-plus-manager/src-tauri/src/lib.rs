@@ -74,6 +74,7 @@ pub fn run() {
             commands::backend_version,
             commands::startup_options,
             host_mirror_commands::z8_host_status,
+            host_mirror_commands::z8_confirm_host,
             host_mirror_commands::z8_install_host,
             host_mirror_commands::z8_cancel_host_install,
             commands::consume_pending_manager_navigation,
