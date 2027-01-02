@@ -296,7 +296,6 @@ mod process_identity_tests {
         assert_eq!(parse_ps_elapsed_seconds("invalid"), None);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_codex_process_scan_matches_app_executables_not_command_arguments() {
         let processes = [
@@ -306,12 +305,15 @@ mod process_identity_tests {
             "  44 /Applications/Codex++.app/Contents/MacOS/CodexPlusPlus",
             "  45 /bin/zsh -lc '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'",
             "  46 /usr/bin/open -W -a /Applications/ChatGPT.app",
+            "  47 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT Helper",
+            "  48 /Applications/ChatGPT Dev.app/Contents/MacOS/ChatGPT Dev --flag",
+            "  49 /Applications/Renamed.app/Contents/MacOS/Codex",
         ];
 
         // The test must not depend on applications installed on the test Mac.
         assert_eq!(
             macos_codex_process_ids_with(processes, |_| Some("com.openai.codex".into())),
-            vec![11, 42]
+            vec![11, 42, 48, 49]
         );
     }
 
@@ -1182,6 +1184,11 @@ fn is_macos_codex_desktop_main_with(
     let Some((app_dir, executable_name)) = executable.rsplit_once(".app/Contents/MacOS/") else {
         return false;
     };
+    // Match the same main executables as installation discovery. A bundle
+    // identifier alone does not distinguish other binaries inside the app.
+    if !crate::app_paths::is_macos_codex_main_executable(executable_name) {
+        return false;
+    }
     let app_dir = format!("{app_dir}.app");
 
     // 一级判据：`.app` 的 bundle id。读得到就以此为准——`ChatGPT.app`（Codex 桌面版）
