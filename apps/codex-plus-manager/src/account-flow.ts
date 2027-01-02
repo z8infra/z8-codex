@@ -291,6 +291,9 @@ export function canSubmitAuth(input: {
 }
 
 const ACCOUNT_ERROR_COPY: Record<string, string> = {
+  account_keychain_unavailable: "无法访问 Mac 的“登录”钥匙串。请先在“钥匙串访问”中确认它已解锁，再退出并重新打开 Z8。请勿删除旧凭据。",
+  account_vault_unavailable: "本机账户文件无法读写。请检查可用空间和文件夹权限，保留原有账户文件。",
+  account_migration_required: "这台 Mac 上有旧版账户，请先在账户页面解锁并导入，保留原有钥匙串条目。",
   account_invalid_credentials: "邮箱或密码错误，请重试。",
   account_request_invalid: "提交内容无效，请检查后重试。",
   account_registration_invalid: "注册信息无效，请检查验证码和密码。",
@@ -361,9 +364,11 @@ export function accountErrorCode(message: string): string {
 }
 
 /**
- * A failed credential check does not invalidate the browser challenge. Only
- * challenge-specific failures should force a new proof and widget instance.
+ * A local persistence failure happens after the server accepted the login.
+ * Its challenge has already been consumed. Keep ordinary credential failures unchanged.
  */
 export function shouldResetCaptchaAfterFailure(message: string): boolean {
-  return CAPTCHA_ERROR_CODES.has(accountErrorCode(message));
+  const code = accountErrorCode(message);
+  return CAPTCHA_ERROR_CODES.has(code) || code === "account_keychain_unavailable"
+    || code === "account_vault_unavailable" || code === "account_migration_required";
 }

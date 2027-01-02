@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   native:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -15,10 +15,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - name: Compile native account tests
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           mkdir -p probe
           cat >> crates/codex-plus-core/src/lib.rs <<'RS'
 
@@ -36,7 +38,7 @@ jobs:
               }
           }
           RS
-          cargo test --locked -p codex-plus-core --lib --no-run --message-format=json > "$RUNNER_TEMP/target.json"
+          cargo test --locked --target aarch64-apple-darwin -p codex-plus-core --lib --no-run --message-format=json > "$RUNNER_TEMP/target.json"
           python3 - "$RUNNER_TEMP/target.json" <<'PY'
           import json, shutil, sys
           data = [json.loads(line) for line in open(sys.argv[1])]
@@ -45,7 +47,8 @@ jobs:
           shutil.copy2(paths[0], 'probe/z8-native-tests')
           PY
           codesign --force --sign - probe/z8-native-tests
-          probe/z8-native-tests z8_secure_store::mac_vault::tests watcher::macos_identity_compat_tests:: watcher::process_identity_tests::macos_codex_process_scan app_paths:: official_accounts:: --test-threads=1
+          # Execute this cross-compiled test binary on the target Mac.
+          test "$(lipo -archs probe/z8-native-tests)" = arm64
           (cd probe && shasum -a 256 z8-native-tests > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -73,9 +76,15 @@ jobs:
           key = 'pub const Z8_CREDENTIAL_SERVICE: &str = "com.z8.codex.manager";'
           assert src.count(key) == 1
           p.write_text(src.replace(key, key.replace(".manager", ".manager.qa146b")))
+          # Preserve the login Keychain by keeping HOME, but use a new app state directory.
+          paths = Path("crates/codex-plus-core/src/paths.rs")
+          state = paths.read_text()
+          marker = 'const APP_STATE_DIR: &str = ".codex-session-delete";'
+          assert state.count(marker) == 1
+          paths.write_text(state.replace(marker, marker.replace(".codex-session-delete", ".cache/z8-codex-qa146b/state")))
           PY
-          cargo build --locked
-          MACOS_BUILD_NUMBER="$GITHUB_RUN_NUMBER" BINARY_DIR="$PWD/target/debug" bash scripts/installer/macos/package-dmg.sh 1.4.6 arm64
+          cargo build --locked --target aarch64-apple-darwin
+          MACOS_BUILD_NUMBER="$GITHUB_RUN_NUMBER" BINARY_DIR="$PWD/target/aarch64-apple-darwin/debug" bash scripts/installer/macos/package-dmg.sh 1.4.6 arm64
           ditto -c -k --keepParent dist/macos/stage candidate.zip
       - uses: actions/upload-artifact@v4
         with:
