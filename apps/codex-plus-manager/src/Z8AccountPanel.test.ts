@@ -197,7 +197,22 @@ test("account error codes remain discoverable after localized copy is rendered",
   assert.equal(accountErrorCode("账户操作未完成，请重试。"), "");
 });
 
-test("captcha only resets for challenge failures, not invalid credentials", () => {
+test("a local save failure explains recovery and discards the used login challenge", () => {
+  for (const [code, label] of [
+    ["account_keychain_unavailable", "钥匙串"],
+    ["account_vault_unavailable", "文件"],
+    ["account_migration_required", "旧版账户"],
+  ]) {
+    const detail = code + ": hidden-detail";
+    const message = accountFailureMessage(detail);
+    assert.ok(message.includes(label));
+    assert.equal(message.includes("hidden-detail"), false);
+    assert.equal(accountErrorCode(message), code);
+    assert.equal(shouldResetCaptchaAfterFailure(detail), true);
+  }
+});
+
+test("captcha resets for challenge failures but not invalid credentials", () => {
   assert.equal(shouldResetCaptchaAfterFailure("account_invalid_credentials: invalid"), false);
   assert.equal(shouldResetCaptchaAfterFailure("account_request_invalid: invalid"), false);
   assert.equal(shouldResetCaptchaAfterFailure("account_captcha_failed: rejected"), true);

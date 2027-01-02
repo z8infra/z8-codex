@@ -318,6 +318,28 @@ fn command_error<T: Serialize + Default>(error: impl Into<String>) -> CommandRes
     }
 }
 
+fn session_storage_error(context: &str, error: SecureStoreError) -> String {
+    match error {
+        SecureStoreError::Backend { operation: "keychain" } => "account_keychain_unavailable".into(),
+        SecureStoreError::Backend { operation: "vault" } => "account_vault_unavailable".into(),
+        SecureStoreError::Backend { operation: "migration" } => "account_migration_required".into(),
+        _ => format!("{context}：{error}"),
+    }
+}
+
+fn commit_failure<T: Serialize + Default>(context: &str, error: String) -> CommandResult<T> {
+    match error.as_str() {
+        "account_keychain_unavailable" | "account_vault_unavailable" | "account_migration_required" => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "z8.account.error",
+                serde_json::json!({ "code": error }),
+            );
+            command_error(error)
+        }
+        _ => command_error(format!("{context}：{error}")),
+    }
+}
+
 fn account_error<T: Serialize + Default>(error: AccountError) -> CommandResult<T> {
     // Keep account failures available in the in-app diagnostic log without
     // persisting the server message, email address, or any proof/token data.
@@ -695,8 +717,8 @@ fn persist_and_commit(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let previous = secure_store()
         .load()
-        .map_err(|error| format!("无法读取现有 Z8 安全凭据：{error}"))?;
-    persist_account(&session, keys).map_err(|error| format!("无法保存 Z8 安全凭据：{error}"))?;
+        .map_err(|error| session_storage_error("无法读取现有 Z8 安全凭据", error))?;
+    persist_account(&session, keys).map_err(|error| session_storage_error("无法保存 Z8 安全凭据", error))?;
     match operation.commit(session.clone()) {
         Ok(committed) => {
             set_keys(keys.to_vec());
@@ -724,14 +746,14 @@ fn persist_current_keys(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let previous = secure_store()
         .load()
-        .map_err(|error| format!("无法读取现有 Z8 安全凭据：{error}"))?;
+        .map_err(|error| session_storage_error("无法读取现有 Z8 安全凭据", error))?;
     let Some(current) = state().sessions.snapshot() else {
         return Err("Z8 账户已退出，请重试".to_string());
     };
     if !same_session(&current, session) {
         return Err("Z8 账户已切换，请重试".to_string());
     }
-    persist_account(session, keys).map_err(|error| format!("无法保存 Z8 安全凭据：{error}"))?;
+    persist_account(session, keys).map_err(|error| session_storage_error("无法保存 Z8 安全凭据", error))?;
     // Reuse the operation generation gate for key-only refreshes. Comparing
     // token values is insufficient: a late request can belong to a newer
     // operation that happens to return the same session tokens.
@@ -897,7 +919,7 @@ pub async fn z8_complete_two_factor(input: Z8TwoFactorInput) -> CommandResult<Z8
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .release(handle.id);
-            command_error(format!("登录未完成：{error}"))
+            commit_failure("登录未完成", error)
         }
     }
 }
@@ -944,7 +966,7 @@ pub async fn z8_login(input: Z8LoginInput) -> CommandResult<Z8AccountPayload> {
                 .unwrap_or_default();
             match persist_and_commit(&operation, session, &keys) {
                 Ok(session) => successful("登录成功", account_payload(&keys, Some(&session))),
-                Err(error) => command_error(format!("登录未完成：{error}")),
+                Err(error) => commit_failure("登录未完成", error),
             }
         }
     }
@@ -979,7 +1001,7 @@ pub async fn z8_register(input: Z8RegisterInput) -> CommandResult<Z8AccountPaylo
         .unwrap_or_default();
     match persist_and_commit(&operation, session, &keys) {
         Ok(session) => successful("注册成功", account_payload(&keys, Some(&session))),
-        Err(error) => command_error(format!("注册未完成：{error}")),
+        Err(error) => commit_failure("注册未完成", error),
     }
 }
 
@@ -1016,7 +1038,7 @@ pub async fn z8_refresh_session() -> CommandResult<Z8AccountPayload> {
             },
             account_payload(&keys, Some(&session)),
         ),
-        Err(error) => command_error(format!("会话刷新未完成：{error}")),
+        Err(error) => commit_failure("会话刷新未完成", error),
     }
 }
 
@@ -1056,7 +1078,7 @@ pub async fn z8_redeem(code: String) -> CommandResult<Z8RedeemPayload> {
                 account: account_payload(&keys, Some(&session)),
             },
         ),
-        Err(error) => command_error(format!("兑换未完成：{error}")),
+        Err(error) => commit_failure("兑换未完成", error),
     }
 }
 
@@ -1152,7 +1174,7 @@ pub async fn z8_refresh_keys() -> CommandResult<Z8AccountPayload> {
         Err(error) => return account_error(error),
     };
     if let Err(error) = persist_current_keys(&operation, &session, &keys) {
-        return command_error(format!("API Key 刷新未完成：{error}"));
+        return commit_failure("API Key 刷新未完成", error);
     }
     successful("API Key 已刷新", account_payload(&keys, Some(&session)))
 }
@@ -1406,7 +1428,7 @@ pub async fn z8_apply_key(key_id: String) -> CommandResult<Z8AccountPayload> {
         }
     }
     if let Err(error) = persist_current_keys(&operation, &session, &keys) {
-        return command_error(format!("无法更新 Z8 安全凭据：{error}"));
+        return commit_failure("无法更新 Z8 安全凭据", error);
     }
     let Some(key) = keys.iter().find(|value| value.id == key_id) else {
         return CommandResult {
@@ -1783,6 +1805,20 @@ pub async fn z8_check_provider(key_id: String) -> CommandResult<HealthCheckResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_failures_have_stable_codes_without_account_data() {
+        for (operation, expected) in [
+            ("keychain", "account_keychain_unavailable"),
+            ("vault", "account_vault_unavailable"),
+            ("migration", "account_migration_required"),
+        ] {
+            let result = session_storage_error("context", SecureStoreError::Backend { operation });
+            assert_eq!(result, expected);
+        }
+        let fallback = session_storage_error("context", SecureStoreError::InvalidPayload);
+        assert!(fallback.starts_with("context："));
+    }
 
     #[test]
     fn account_error_log_detail_contains_only_safe_diagnostics() {
