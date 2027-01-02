@@ -13,6 +13,7 @@ base64.workspace = true
 directories.workspace = true
 futures-util = "0.3"
 fs2.workspace = true
+plist = "1.9"
 reqwest.workspace = true
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 quick-xml = "0.39.4"
@@ -53,7 +54,9 @@ windows = { version = "0.58", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
+zeroize = "1.8"
 
 [dev-dependencies]
+zeroize = "1.8"
 tempfile.workspace = true
 wiremock = "0.6"

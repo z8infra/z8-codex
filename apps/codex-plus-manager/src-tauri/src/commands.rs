@@ -635,6 +635,11 @@ pub fn launch_codex_plus(request: LaunchRequest) -> CommandResult<Value> {
             }),
         );
     };
+    if request.z8_mode && codex_plus_core::official_accounts::selected().ok().flatten().is_some()
+        && codex_plus_core::official_accounts::desktop_running()
+    {
+        return failed("请先确认重启，再切回 Z8 API。", json!({}));
+    }
     if request.z8_mode {
         if let Err(error) = crate::z8_commands::ensure_z8_provider_applied_for_launch() {
             return failed(
@@ -795,11 +800,21 @@ pub fn restart_codex_plus(request: LaunchRequest) -> CommandResult<Value> {
             );
         }
     };
+    let switching_to_api = request.z8_mode && codex_plus_core::official_accounts::selected().ok().flatten().is_some();
+    if switching_to_api {
+        if let Err(error) = crate::z8_commands::ensure_z8_provider_applied_for_launch() {
+            return failed(&error.to_string(), json!({}));
+        }
+    }
     let native_browser_shutdown = match stop_codex_plus_for_restart(
         || {
-            codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(
-                request.debug_port,
-            )
+            if switching_to_api {
+                codex_plus_core::watcher::stop_codex_processes_and_wait();
+            } else {
+                codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(
+                    request.debug_port,
+                )
+            }
         },
         || {
             codex_plus_core::native_browser::wait_for_monitor_shutdown(
@@ -1247,6 +1262,24 @@ fn spawn_silent_launcher(request: &LaunchRequest) -> anyhow::Result<()> {
     args.push(request.debug_port.to_string());
     args.push("--helper-port".to_string());
     args.push(request.helper_port.to_string());
+    if request.z8_mode {
+        args.push("--use-z8-api".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Direct spawn preserves the OS parent identity. Do not forward any
+        // credentials, tokens or bypass switches to the launcher.
+        if !request.z8_mode && codex_plus_core::official_accounts::selected()?.is_none() {
+            crate::z8_commands::ensure_z8_provider_applied_for_launch()?;
+        }
+        let path = codex_plus_core::install::companion_binary_path(SILENT_BINARY);
+        let mut child = std::process::Command::new(path).args(&args).spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     codex_plus_core::install::spawn_companion(SILENT_BINARY, &args).map(|_| ())
 }
 
@@ -5173,7 +5206,7 @@ fn read_optional_text_file(path: &std::path::Path) -> anyhow::Result<String> {
 
 
 
-fn open_url(url: &str) -> anyhow::Result<()> {
+pub(crate) fn open_url(url: &str) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         codex_plus_core::windows_open_url(url)

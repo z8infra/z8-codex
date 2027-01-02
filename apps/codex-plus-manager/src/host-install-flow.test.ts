@@ -88,9 +88,10 @@ test("missing host dialog waits for its explicit download button before invoking
     onAccount: () => {},
   });
   const html = renderToStaticMarkup(dialog);
-  assert.match(html, /启动 Z8 Codex 前，本机需要安装官方 Codex 桌面版。已安装的用户可跳过此步骤；尚未安装请点击“安装”。/);
-  assert.match(html, /如果下载速度较慢，建议前往官方渠道或其他正规渠道下载并安装最新版 Codex 桌面版，完成后返回此处重新检测。/);
-  assert.match(html, /Z8 提供的官方 Codex Desktop 镜像/);
+  assert.match(html, /新版 ChatGPT 已包含 Codex/);
+  assert.match(html, /旧版 Codex 桌面应用也能继续用/);
+  assert.match(html, /选择 ChatGPT.exe 或 Codex.exe/);
+  assert.match(html, /Z8 提供的官方桌面应用镜像/);
   assert.match(html, /Windows x64（Intel \/ AMD）/);
   assert.match(html, /Codex-windows-x64\.msix/);
   assert.match(html, /点击下载后检查该平台资源是否已发布/);
@@ -109,8 +110,10 @@ test("missing host dialog waits for its explicit download button before invoking
   const readyDialog = HostInstallDialog({
     state: flow.getState(), onClose: () => {}, onInstall: () => {}, onRecheck: () => {}, onAccount: () => { accountAction += 1; },
   });
-  assert.match(renderToStaticMarkup(readyDialog), /登录 \/ 创建账户/);
-  const accountButton = findButton(readyDialog, "登录 / 创建账户");
+  assert.match(renderToStaticMarkup(readyDialog), /前往账户页/);
+  assert.ok(findButton(readyDialog, "完成"));
+  assert.doesNotMatch(renderToStaticMarkup(readyDialog), /稍后处理|下载并安装/);
+  const accountButton = findButton(readyDialog, "前往账户页");
   assert.ok(accountButton);
   accountButton.props.onClick();
   assert.equal(accountAction, 1);
@@ -276,7 +279,7 @@ test("recheck after a failed install reaches the ready state without another ins
   assert.deepEqual(commands, ["z8_host_status", "z8_install_host", "z8_host_status"]);
   assert.match(renderToStaticMarkup(HostInstallDialog({
     state: flow.getState(), onClose: () => {}, onInstall: () => {}, onRecheck: () => {}, onAccount: () => {},
-  })), /登录 \/ 创建账户/);
+  })), /前往账户页/);
 });
 
 test("post-install host mismatch preserves the native installation guidance", async () => {
@@ -451,4 +454,88 @@ test("a missing target filename fails closed before install command", async () =
   assert.match(html, /无法确认适合本机的镜像资源/);
   assert.equal(await flow.install(), false);
   assert.deepEqual(commands, ["z8_host_status"]);
+});
+
+test("stale path requires confirmation and never offers a duplicate install", async () => {
+  const replacementPath = "/Applications/ChatGPT 2.app";
+  const proposed = { ...missingHost, platform: "macos-arm64", replacementPath, invalidPath: true, resumable: true };
+  const calls: Array<unknown> = [];
+  const saved: string[] = [];
+  const flow = new HostInstallFlow({
+    invoke: async <T,>(command: string, args?: Record<string, unknown>) => {
+      calls.push([command, args]);
+      return (saved.length ? { ...missingHost, installed: true } : proposed) as T;
+    },
+    listenProgress: async () => () => {},
+  });
+  const stale = "/Applications/Codex.app";
+  assert.equal(await flow.requireHost(stale), false);
+  assert.equal(await flow.install(), false);
+  assert.equal(await flow.recheck(), false);
+  assert.deepEqual(calls, Array(2).fill(["z8_host_status", { appPath: stale }]));
+  let confirmation: Promise<boolean> | undefined;
+  const dialog = HostInstallDialog({
+    state: flow.getState(), onClose: () => {}, onInstall: () => {}, onRecheck: () => {}, onAccount: () => {},
+    onChoose: () => {}, onConfirm: (path) => {
+      confirmation = flow.chooseHost(async () => path, async (value) => { saved.push(value); });
+    },
+  });
+  const html = renderToStaticMarkup(dialog);
+  assert.match(html, /ChatGPT 2\.app/);
+  assert.match(html, /手动选择应用/);
+  assert.doesNotMatch(html, /下载并安装|继续安装|匹配资源/);
+  assert.deepEqual(saved, []);
+  const confirm = findButton(dialog, "确认使用此应用");
+  assert.ok(confirm);
+  confirm.props.onClick();
+  assert.equal(await confirmation, true);
+  assert.deepEqual(saved, [replacementPath]);
+  assert.deepEqual(calls.at(-1), ["z8_host_status", undefined]);
+  assert.equal(flow.getState().phase, "complete");
+});
+
+test("manual selection is available without a mirror, preserves cancellation and handles invalid choices", async () => {
+  const flow = new HostInstallFlow({
+    invoke: async <T,>() => ({ ...missingHost, platform: "macos-arm64", supported: false, selectedAsset: null }) as T,
+    listenProgress: async () => () => {},
+  });
+  await flow.check(true);
+  let picks = 0;
+  const dialog = HostInstallDialog({
+    state: flow.getState(), onClose: () => {}, onInstall: () => {}, onRecheck: () => {}, onAccount: () => {},
+    onChoose: () => { picks += 1; },
+  });
+  const choose = findButton(dialog, "手动选择应用");
+  assert.ok(choose);
+  choose.props.onClick();
+  assert.equal(picks, 1);
+  const html = renderToStaticMarkup(dialog);
+  assert.match(html, /ChatGPT.app 或 Codex.app/);
+  assert.match(html, /请勿选择 ChatGPT Classic/);
+  assert.doesNotMatch(html, /下载并安装/);
+  const before = flow.getState();
+  assert.equal(await flow.chooseHost(async () => null, async () => assert.fail()), false);
+  assert.deepEqual(flow.getState(), before);
+  assert.equal(await flow.chooseHost(async () => "Classic.app", async () => { throw "不支持 Classic"; }), false);
+  assert.equal(flow.getState().error, "不支持 Classic");
+  assert.equal(flow.getState().host?.installed, false);
+});
+
+test("a pending native picker blocks competing checks, downloads and duplicate saves", async () => {
+  let resolvePicker: (value: string | null) => void = () => {};
+  const flow = new HostInstallFlow({
+    invoke: async <T,>(command: string) => {
+      assert.equal(command, "z8_host_status");
+      return missingHost as T;
+    },
+    listenProgress: async () => () => {},
+  });
+  await flow.check(true);
+  const first = flow.chooseHost(() => new Promise((resolve) => { resolvePicker = resolve; }), async () => assert.fail());
+  assert.equal(await flow.chooseHost(async () => "ignored", async () => assert.fail()), false);
+  assert.equal(await flow.check(true), false);
+  assert.equal(await flow.install(), false);
+  resolvePicker(null);
+  assert.equal(await first, false);
+  assert.equal(flow.getState().phase, "idle");
 });

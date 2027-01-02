@@ -120,7 +120,8 @@ import {
   Z8_BRAND,
   Z8_FEATURES,
 } from "./brand-config";
-import { Z8AccountPanel } from "./Z8AccountPanel";
+import { AccountHub } from "./AccountHub";
+import { official, errorMessage as officialError } from "./official-account-flow";
 import { HostInstallDialog } from "./HostInstallDialog";
 import { HostInstallFlow, type HostInstallProgress } from "./host-install-flow";
 
@@ -859,7 +860,7 @@ const SETTINGS_STEPWISE_SECTION_ID = "settings-stepwise";
 const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string; tool?: string }> = [
   // Z8 账户是默认入口；概览承载当前状态。
   { id: "overview", label: t("概览"), icon: LayoutDashboard },
-  { id: "account", label: t("Z8 账户"), icon: ShieldCheck, tool: "codex" },
+  { id: "account", label: t("账号管理"), icon: ShieldCheck, tool: "codex" },
   { id: "relay", label: t("供应商配置"), icon: KeyRound, tool: "codex" },
   { id: "sessions", label: t("会话管理"), icon: MessageCircle, tool: "codex" },
   { id: "context", label: t("MCP&插件"), icon: Network, tool: "codex" },
@@ -1137,10 +1138,8 @@ export function App() {
       setSettingsForm(normalized);
       // 顶栏聚焦的工具以后端存的为准，避免刷新后跳回 codex。
       setActiveTool("codex");
-      setLaunchForm((current) => ({
-        ...current,
-        appPath: current.appPath || result.settings.codexAppPath || "",
-      }));
+      // The manual override is intentionally separate from the saved path.
+      // Otherwise a Store upgrade turns a stale preference into a forced path.
       if (!silent) showResultNotice(t("设置已加载"), result, { silentSuccess: true });
       return normalized;
     }
@@ -1492,7 +1491,34 @@ export function App() {
     return false;
   };
 
-  const launch = async (z8Mode = false): Promise<boolean> => {
+  const confirmAccountRestart = (title: string, detail: string) =>
+    new Promise<boolean>(resolve => setConfirmDialog({
+      title, message: detail, confirmText: "确认重启", cancelText: t("取消"), resolve,
+    }));
+
+  // Check at invocation time so the overview and toolbar never use a stale
+  // choice captured by a previous render or a different window.
+  const launchSelectedAccount = async (restart: boolean): Promise<boolean | null> => {
+    try {
+      const state = await official({ action: "list" });
+      if (!state.selected) return null;
+      if (state.running && !restart) {
+        showNotice("ChatGPT 账号", "Codex 已在运行。", "ok");
+        return true;
+      }
+      if (state.running && !(await confirmAccountRestart("重启 Codex", "重启会中断正在进行的任务，请先保存工作。"))) return false;
+      await official({ action: "choose", id: state.selected, only: false, confirmed: state.running });
+      window.dispatchEvent(new Event("z8-accounts-changed"));
+      showNotice("ChatGPT 账号", "已启动官方桌面应用。", "ok");
+      await refreshOverview(true);
+      return true;
+    } catch (error) {
+      showNotice("ChatGPT 账号", officialError(error), "failed");
+      return false;
+    }
+  };
+
+  const launch = async (z8Mode = false, restartForApi = false): Promise<boolean> => {
     if (z8Mode) {
       const accountStatus = await run<Z8AccountStartupResult>(() => call<Z8AccountStartupResult>("z8_account_status"));
       if (!accountStatus?.authenticated) {
@@ -1501,7 +1527,11 @@ export function App() {
       }
     }
     if (!(await hostInstallFlow.requireHost(launchForm.appPath))) return false;
-    const result = await launchCommand("launch_codex_plus", false, z8Mode);
+    if (!z8Mode) {
+      const managed = await launchSelectedAccount(false);
+      if (managed !== null) return managed;
+    }
+    const result = await launchCommand(restartForApi ? "restart_codex_plus" : "launch_codex_plus", false, z8Mode);
     if (!result) return false;
     if (!isSuccessStatus(result.status)) {
       showNotice(t("启动任务"), result.message, result.status);
@@ -1514,8 +1544,18 @@ export function App() {
     return resolveLaunchStatus(completion.latest_launch, result.launchStartedAtMs ?? 0) !== "failed";
   };
 
+  const launchApi = async () => {
+    const state = await official({ action: "list" });
+    const switching = !!state.selected && state.running;
+    if (switching && !(await confirmAccountRestart("切回 Z8 API",
+      "重启将中断当前任务，请先保存工作。启动后将使用所选 API Key，消耗 Z8 余额。"))) return;
+    return launch(true, switching);
+  };
+
   const restart = async (syncActiveRelay = false) => {
     if (!(await hostInstallFlow.requireHost(launchForm.appPath))) return false;
+    const managed = await launchSelectedAccount(true);
+    if (managed !== null) return managed;
     const result = await launchCommand("restart_codex_plus", syncActiveRelay);
     if (!result) return false;
     if (!isSuccessStatus(result.status)) {
@@ -2477,7 +2517,8 @@ export function App() {
       })) {
         changeRoute("about");
       }
-      const accountStatus = await run<Z8AccountStartupResult>(() => call<Z8AccountStartupResult>("z8_account_status"));
+      const selected = await official({ action: "list" }).then(result => result.selected).catch(() => null);
+      const accountStatus = selected ? null : await run<Z8AccountStartupResult>(() => call<Z8AccountStartupResult>("z8_account_status"));
       if (accountStatus && canApplyZ8StartupNavigation({
         route: routeRef.current,
         startupRevision,
@@ -2493,7 +2534,7 @@ export function App() {
       }
       // Do not expose the Codex installer before the Z8 account gate. Once the
       // account page reports authentication, it performs the same check.
-      if (accountStatus?.authenticated) void hostInstallFlow.check(true);
+      if (selected || accountStatus?.authenticated) void hostInstallFlow.check(true);
       await refreshOverview(true);
       await refreshTools(true);
       if (!handledNavigation) await refreshSettings(true);
@@ -2604,15 +2645,34 @@ export function App() {
     window.localStorage.setItem("z8-codex-theme", theme);
   }, [theme]);
 
+  const pickHost = async (mode: "folder" | "file" = "file") => {
+    const selected = await open(mode === "folder"
+      ? { directory: true, multiple: false, title: t("选择应用目录") }
+      : {
+          directory: false, multiple: false,
+          title: isWindowsPlatform ? t("选择 ChatGPT.exe 或 Codex.exe") : t("选择新版 ChatGPT.app 或旧版 Codex.app"),
+          filters: [{ name: t("桌面应用"), extensions: isWindowsPlatform ? ["exe"] : ["app"] }],
+        });
+    return typeof selected === "string" ? selected.trim() || null : null;
+  };
+
+  const confirmHost = async (appPath: string) => {
+    const normalized = await invoke<string>("z8_confirm_host", { appPath });
+    setSettingsForm((current) => ({ ...current, codexAppPath: normalized }));
+    setSettings((current) => current && ({
+      ...current, settings: { ...current.settings, codexAppPath: normalized },
+    }));
+    setLaunchForm((current) => ({ ...current, appPath: "" }));
+    void refreshOverview(true);
+  };
+
   const saveCodexAppPath = async (appPath: string) => {
-    const next = { ...settingsForm, codexAppPath: appPath };
-    const result = await run(() => call<SettingsMutationResult>("save_settings", { settings: next }));
-    if (result && isSuccessStatus(result.status)) {
-      const normalized = (await applySettingsMutation(result, next)) ?? normalizeSettings(next);
-      setLaunchForm((current) => ({ ...current, appPath: normalized.codexAppPath }));
-      await refreshOverview(true);
+    try {
+      await confirmHost(appPath);
+      showNotice(t("Codex 应用路径"), t("应用路径已保存，之后启动会自动复用。"), "ok");
+    } catch (error) {
+      showNotice(t("Codex 应用路径"), t(String(error)), "failed");
     }
-    return result;
   };
 
   const actions = useMemo(
@@ -2634,30 +2694,11 @@ export function App() {
       resetSettings,
       resetImageOverlaySettings,
       chooseCodexAppPath: async (mode: "folder" | "file") => {
-        let selected: unknown;
         try {
-          selected = await open(
-            mode === "folder"
-              ? { directory: true, multiple: false, title: t("选择 Codex 应用目录") }
-              : {
-                  directory: false,
-                  multiple: false,
-                  title: t("选择 Codex.exe 或 Codex.app"),
-                  filters: [{ name: t("Codex 应用"), extensions: ["exe", "app"] }],
-                },
-          );
+          const path = await pickHost(mode);
+          if (path) await saveCodexAppPath(path);
         } catch (error) {
-          // Surface plugin failures (e.g. missing capability permission) so the
-          // buttons no longer appear unresponsive — see #345.
-          const message = error instanceof Error ? error.message : String(error);
-          showNotice(t("Codex 应用路径"), tf("打开选择器失败：{0}", [message]), "failed");
-          return;
-        }
-        if (typeof selected === "string" && selected.trim()) {
-          const result = await saveCodexAppPath(selected.trim());
-          if (result) {
-            showNotice(t("Codex 应用路径"), t("应用路径已保存，之后启动会自动复用。"), result.status);
-          }
+          showNotice(t("Codex 应用路径"), tf("打开选择器失败：{0}", [String(error)]), "failed");
         }
       },
       clearCodexAppPath: async () => {
@@ -2701,10 +2742,7 @@ export function App() {
           showNotice(t("Codex 应用路径"), t("请先填写或选择应用路径。"), "failed");
           return;
         }
-        const result = await saveCodexAppPath(appPath);
-        if (result) {
-          showNotice(t("Codex 应用路径"), t("应用路径已保存，之后启动会自动复用。"), result.status);
-        }
+        await saveCodexAppPath(appPath);
       },
       syncProvidersNow,
       refreshProviderSyncTargets,
@@ -2889,7 +2927,7 @@ export function App() {
               actions={actions}
             />
           ) : null}
-          {route === "account" ? <Z8AccountPanel onLaunch={() => launch(true)} onAuthenticated={() => { void hostInstallFlow.check(true); }} onReset={resetZ8SupplierProfile} onClose={() => void navigate("overview")} /> : null}
+          {route === "account" ? <AccountHub requireHost={() => hostInstallFlow.requireHost(launchForm.appPath)} onApi={launchApi} onAuthenticated={() => { void hostInstallFlow.check(true); }} onReset={resetZ8SupplierProfile} onClose={() => void navigate("overview")} /> : null}
           {route === "relay" ? (
             <RelayScreen
               settings={settings}
@@ -2999,7 +3037,9 @@ export function App() {
         onInstall={() => void hostInstallFlow.install()}
         onContinue={() => void hostInstallFlow.install()}
         onCancel={() => void hostInstallFlow.cancel()}
-        onRecheck={() => void hostInstallFlow.check(true)}
+        onRecheck={() => void hostInstallFlow.recheck()}
+        onChoose={() => void hostInstallFlow.chooseHost(pickHost, confirmHost)}
+        onConfirm={(path) => void hostInstallFlow.chooseHost(async () => path, confirmHost)}
         onAccount={() => {
           hostInstallFlow.close();
           changeRoute("account");
@@ -4528,13 +4568,13 @@ function MaintenanceScreen({
           <Field label={t("保存的应用路径")}>
             <Input
               value={settings?.settings.codexAppPath ?? ""}
-              placeholder={t("选择 Codex.exe、Codex.app、app 目录或解包目录")}
+              placeholder={t("选择新版 ChatGPT 或旧版 Codex 的应用或安装目录")}
               readOnly
             />
           </Field>
           <Toolbar>
             <Button onClick={() => void actions.chooseCodexAppPath("folder")}>{t("选择应用目录")}</Button>
-            <Button variant="secondary" onClick={() => void actions.chooseCodexAppPath("file")}>{t("选择 Codex.exe")}</Button>
+            <Button variant="secondary" onClick={() => void actions.chooseCodexAppPath("file")}>{t("选择桌面应用")}</Button>
             <Button variant="secondary" onClick={() => void actions.clearCodexAppPath()}>{t("清除保存路径")}</Button>
           </Toolbar>
         </CardContent>
@@ -7730,7 +7770,7 @@ function routeTitle(route: Route) {
 function routeSubtitle(route: Route) {
   const subtitles: Record<Route, string> = {
     overview: t("检查问题、启动与快速修复"),
-    account: t("Z8 账户登录、注册、兑换和 API Key"),
+    account: t("管理 Z8 API 和 ChatGPT 官方账号"),
     relay: t("管理 API 供应商、协议、Key 与配置文件"),
     relayEnvironment: t("排查可能干扰中转站配置的本机环境"),
     sessions: t("查看、删除和修复 Codex 本地会话"),

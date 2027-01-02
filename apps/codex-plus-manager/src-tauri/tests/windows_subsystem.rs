@@ -214,7 +214,12 @@ fn github_release_workflow_builds_separate_macos_x64_and_arm64_dmgs() {
 
     assert!(workflow.contains("macos-15-intel"));
     assert!(workflow.contains("x86_64-apple-darwin"));
-    assert!(workflow.lines().any(|line| line.trim() == "runner: macos-15"));
+    for (arch, target) in [("x64", "x86_64-apple-darwin"), ("arm64", "aarch64-apple-darwin")] {
+        let entry = format!("- arch: {arch}\n            runner: macos-15-intel\n            target: {target}");
+        assert!(workflow.replace("\r\n", "\n").contains(&entry));
+    }
+    assert!(workflow.split_once("  macos-dmg:").unwrap().1.contains("cargo build --release --locked --target ${{ matrix.target }}"));
+    assert!(workflow.contains("lipo -archs"));
     assert!(workflow.contains("aarch64-apple-darwin"));
     assert!(workflow.contains("package-dmg.sh \"$VERSION\" \"${{ matrix.arch }}\""));
     assert!(workflow.contains("target/${{ matrix.target }}/release"));

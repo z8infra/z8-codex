@@ -91,7 +91,7 @@ fn codex_process_filter_keeps_only_windowsapps_codex_processes() {
 }
 
 #[test]
-fn codex_process_filter_keeps_chatgpt_desktop_package_processes() {
+fn codex_process_filter_requires_codex_evidence_for_ambiguous_chatgpt_packages() {
     let processes = [
         (
             21,
@@ -111,7 +111,7 @@ fn codex_process_filter_keeps_chatgpt_desktop_package_processes() {
         ),
     ];
 
-    assert_eq!(codex_process_ids(processes), vec![21, 22]);
+    assert_eq!(codex_process_ids(processes), vec![22]);
 }
 
 #[test]
@@ -224,15 +224,38 @@ fn find_codex_processes_ignores_packaged_resource_cli_binary() {
 
 #[cfg(windows)]
 #[test]
+fn portable_chatgpt_requires_both_desktop_and_codex_components() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("ChatGPT");
+    std::fs::create_dir_all(app.join("resources")).unwrap();
+    std::fs::write(app.join("ChatGPT.exe"), "").unwrap();
+    std::fs::write(app.join("resources/app.asar"), "").unwrap();
+    let processes = [WindowsProcessInfo {
+        process_id: 18,
+        parent_process_id: 0,
+        exe_file: "ChatGPT.exe".to_string(),
+        executable_path: Some(app.join("ChatGPT.exe")),
+    }];
+    assert!(find_codex_processes_from_snapshot(&processes).is_empty());
+    std::fs::write(app.join("resources/codex.exe"), "").unwrap();
+    assert_eq!(find_codex_processes_from_snapshot(&processes), vec![18]);
+}
+
+#[cfg(windows)]
+#[test]
 fn find_codex_processes_combines_store_and_local_installs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp
+        .path()
+        .join("WindowsApps/OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app");
+    std::fs::create_dir_all(app.join("resources")).unwrap();
+    std::fs::write(app.join("ChatGPT.exe"), "").unwrap();
     let processes = [
         WindowsProcessInfo {
             process_id: 11,
             parent_process_id: 0,
             exe_file: "ChatGPT.exe".to_string(),
-            executable_path: Some(std::path::PathBuf::from(
-                r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc\app\ChatGPT.exe",
-            )),
+            executable_path: Some(app.join("ChatGPT.exe")),
         },
         WindowsProcessInfo {
             process_id: 42,
@@ -244,6 +267,8 @@ fn find_codex_processes_combines_store_and_local_installs() {
         },
     ];
 
+    assert_eq!(find_codex_processes_from_snapshot(&processes), vec![42]);
+    std::fs::write(app.join("resources/codex.exe"), "").unwrap();
     assert_eq!(find_codex_processes_from_snapshot(&processes), vec![11, 42]);
 }
 
@@ -256,7 +281,7 @@ fn session_index_cleanup_process_guard_blocks_desktop_apps_but_not_cli() {
             parent_process_id: 0,
             exe_file: "ChatGPT.exe".to_string(),
             executable_path: Some(std::path::PathBuf::from(
-                r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc\app\ChatGPT.exe",
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.0.0_x64__abc\app\ChatGPT.exe",
             )),
         },
         WindowsProcessInfo {
@@ -272,6 +297,14 @@ fn session_index_cleanup_process_guard_blocks_desktop_apps_but_not_cli() {
             executable_path: Some(std::path::PathBuf::from(r"D:\Portable\Codex\Codex.exe")),
         },
         WindowsProcessInfo {
+            process_id: 15,
+            parent_process_id: 0,
+            exe_file: "ChatGPT.exe".to_string(),
+            executable_path: Some(std::path::PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc\app\ChatGPT.exe",
+            )),
+        },
+        WindowsProcessInfo {
             process_id: 14,
             parent_process_id: 0,
             exe_file: "codex.exe".to_string(),
@@ -283,7 +316,7 @@ fn session_index_cleanup_process_guard_blocks_desktop_apps_but_not_cli() {
 
     assert_eq!(
         find_session_index_cleanup_blocking_processes_from_snapshot(&processes),
-        vec![11, 12, 13]
+        vec![11, 12, 13, 15]
     );
     assert_eq!(find_codex_processes_from_snapshot(&processes), vec![11, 13]);
 }

@@ -54,7 +54,7 @@ export function shouldRequireZ8AccountOnStartup(input: {
   return input.route === "overview"
     && !input.handledNavigation
     && !input.showUpdate
-    && input.status === "ok"
+    && ["ok", "keychain_migration", "keychain_locked", "vault_error"].includes(input.status)
     && !input.authenticated;
 }
 

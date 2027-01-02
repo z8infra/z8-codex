@@ -51,6 +51,7 @@ pub mod upstream_worktree;
 pub mod version;
 pub mod vision;
 pub mod watcher;
+pub mod official_accounts;
 #[cfg(windows)]
 mod windows_integration;
 pub mod z8_account;
